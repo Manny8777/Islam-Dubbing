@@ -94,6 +94,9 @@ def snapshot(job, r):
     r["outputs"] = outs
     r["lines"] = len(job.units)
     r["translation_model"] = job.data.get("translation_model")
+    r["direction"] = job.data.get("direction", "ar-en")
+    r["duration"] = job.data.get("duration")
+    r["flex_plan"] = copy.deepcopy(job.data.get("flex_plan"))
     job.data["active_run"] = r["id"]
     job.save()
 
@@ -122,6 +125,14 @@ def activate(job, rid):
     job.data["outputs"] = list(r["outputs"])
     job.data["active_run"] = r["id"]
     job.data["translation_model"] = r.get("translation_model") or r["config"].get("llm_model")
+    if r.get("direction") in {"ar-en", "en-ar"}:
+        job.data["direction"] = r["direction"]
+    if r.get("duration") is not None:
+        job.data["duration"] = r["duration"]
+    if r.get("flex_plan"):
+        job.data["flex_plan"] = copy.deepcopy(r["flex_plan"])
+    else:
+        job.data.pop("flex_plan", None)
     job.data["stage"] = "done" if r["outputs"] else "review"
     job.save()
     return r

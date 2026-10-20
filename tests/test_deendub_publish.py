@@ -33,6 +33,11 @@ class FakeRemote:
         self.expired = False
         self.gate = None
         self.revision = "revision"
+        self.source_done = False
+        self.source_uploads = {}
+        self.source_fail_part = None
+        self.source_expired = False
+        self.source_details = None
 
     def __call__(self, token):
         return self
@@ -45,9 +50,31 @@ class FakeRemote:
             return {"dub": {"id": "dub-1", "status": "done" if self.published else "review",
                             "title": self.title or body["title"], "description": self.description or body["description"],
                             "video_url": "/video" if self.video_done else None,
+                            "source_ready": self.source_done,
                             "thumb_url": "/thumb" if self.thumb_done else None},
                     "published_url": "https://deendub.com/#/watch?v=dub-1&lang=en",
                     "renderer_revision": self.revision, "render_generation": None}
+        if "/api/admin/imports/dub-1/source" in path:
+            if path.endswith("/source"):
+                self.source_details = body
+                if self.source_done:
+                    return {"existing": True, "complete": True, "dub": {"source_ready": True}}
+                return {"token": "private-source-token", "part_size": 1024 * 1024,
+                        "part_count": (body["size"] + 1024 * 1024 - 1) // (1024 * 1024)}
+            if path.endswith("/status"):
+                if self.source_expired:
+                    raise deendub.PublishError("expired", 410)
+                return {"complete": self.source_done, "attached": self.source_done}
+            if "/part/" in path:
+                number = int(path.rsplit("/", 1)[1])
+                if number == self.source_fail_part:
+                    raise deendub.PublishError("temporary source failure", 503)
+                self.source_uploads[number] = self.source_uploads.get(number, 0) + 1
+                return {"partNumber": number, "etag": f"source-etag-{number}"}
+            if path.endswith("/complete"):
+                self.source_done = True
+                return {"complete": True, "attached": True, "dub": {"source_ready": True}}
+            raise AssertionError(path)
         if path.endswith("/upload/status"):
             if self.expired:
                 raise deendub.PublishError("expired", 410)
@@ -97,9 +124,12 @@ class PublisherTests(unittest.TestCase):
         self.output = self.job / "output" / "dubbed.mp4"
         self.output.parent.mkdir(parents=True)
         self.output.write_bytes(b"a" * (1024 * 1024 + 5))
+        self.source = self.job / "source.mp4"
+        self.source.write_bytes(b"original" * 150000)
         self.subtitle = self.output.parent / "subs_en.srt"
         self.subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nA faithful translation.\n", encoding="utf-8")
-        self.job_data = {"outputs": ["output/dubbed.mp4", "output/subs_en.srt"], "direction": "ar-en"}
+        self.job_data = {"outputs": ["output/dubbed.mp4", "output/subs_en.srt"], "direction": "ar-en",
+                         "source": "source.mp4"}
         self.body = {"path": "output/dubbed.mp4", "title": "A useful title", "description": "The description."}
         self.remote = FakeRemote()
         self.publisher = deendub.Publisher(self.root, self.workspace, self.remote)
@@ -108,7 +138,7 @@ class PublisherTests(unittest.TestCase):
         self.probe = patch.object(deendub, "probe_video", return_value=10)
         self.probe.start()
         self.ffmpeg = patch.object(deendub.subprocess, "run", side_effect=self.thumbnail)
-        self.ffmpeg.start()
+        self.ffmpeg_mock = self.ffmpeg.start()
 
     def tearDown(self):
         self.ffmpeg.stop()
@@ -130,6 +160,9 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(status["state"], "published")
         self.assertEqual(status["url"], "https://deendub.com/#/watch?v=dub-1&lang=en")
         self.assertEqual(self.remote.uploads, {1: 1, 2: 1})
+        self.assertEqual(self.remote.source_uploads, {1: 1, 2: 1})
+        self.assertEqual(self.remote.source_details["sha256"], deendub.file_sha256(self.source))
+        self.assertEqual(self.remote.source_details["duration_s"], 10)
         payload = self.remote.calls[0][2]
         self.assertEqual(payload["title"], self.body["title"])
         self.assertEqual(payload["description"], self.body["description"])
@@ -173,7 +206,8 @@ class PublisherTests(unittest.TestCase):
         self.run_publish()
         self.remote.calls.clear()
         self.assertEqual(self.run_publish()["state"], "published")
-        self.assertEqual([p for _, p, _ in self.remote.calls], ["/api/admin/imports"])
+        self.assertEqual([p for _, p, _ in self.remote.calls],
+                         ["/api/admin/imports", "/api/admin/imports/dub-1/source"])
 
     def test_changed_output_gets_new_hash_and_no_old_checkpoint(self):
         self.remote.fail_part = 2
@@ -194,7 +228,8 @@ class PublisherTests(unittest.TestCase):
         self.remote.calls.clear()
         self.assertEqual(self.run_publish()["state"], "published")
         self.assertEqual(self.remote.title, self.body["title"])
-        self.assertEqual([p for _, p, _ in self.remote.calls], ["/api/admin/imports", "/api/admin/dubs/dub-1/details"])
+        self.assertEqual([p for _, p, _ in self.remote.calls],
+                         ["/api/admin/imports", "/api/admin/imports/dub-1/source", "/api/admin/dubs/dub-1/details"])
 
     def test_reverse_direction_uses_translated_logical_en_track(self):
         self.job_data["direction"] = "en-ar"
@@ -204,6 +239,76 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(payload["target_lang"], "ar")
         self.assertEqual(payload["source_lang"], "en")
         self.assertIn("الترجمة", payload["subtitles_vtt"])
+
+    def test_already_published_video_backfills_original_without_uploading_dub_again(self):
+        self.remote.published = self.remote.video_done = self.remote.thumb_done = True
+        status = self.run_publish()
+        self.assertEqual(status["state"], "published")
+        self.assertTrue(self.remote.source_done)
+        self.assertEqual(self.remote.uploads, {})
+        self.assertEqual(self.remote.source_uploads, {1: 1, 2: 1})
+
+    def test_original_upload_resumes_after_restart(self):
+        self.remote.source_fail_part = 2
+        self.assertEqual(self.run_publish()["state"], "error")
+        self.assertFalse(self.remote.published)
+        self.publisher = deendub.Publisher(self.root, self.workspace, self.remote)
+        self.remote.source_fail_part = None
+        self.assertEqual(self.run_publish()["state"], "published")
+        self.assertEqual(self.remote.source_uploads, {1: 1, 2: 1})
+
+    def test_expired_original_session_is_reset_for_retry(self):
+        self.remote.source_fail_part = 2
+        self.run_publish()
+        self.remote.source_fail_part = None
+        self.remote.source_expired = True
+        self.assertEqual(self.run_publish()["state"], "error")
+        self.assertNotIn("source_upload", self.publisher._read("test-job"))
+        self.remote.source_expired = False
+        self.assertEqual(self.run_publish()["state"], "published")
+        self.assertEqual(self.remote.source_uploads, {1: 2, 2: 1})
+
+    def test_missing_original_is_an_error_not_false_published(self):
+        self.source.unlink()
+        self.assertEqual(self.run_publish()["state"], "error")
+        self.assertIn("original", self.publisher.status("test-job")["error"])
+        self.assertEqual(self.remote.calls, [])
+
+    def test_source_path_cannot_escape_job_directory(self):
+        for selected in ["../../outside.mp4", str(self.root / "outside.mp4"), None]:
+            with self.assertRaises(deendub.PublishError):
+                deendub.checked_source(self.job, selected, self.workspace)
+
+    def test_compatible_original_is_copied_exactly_without_conversion(self):
+        state = {}
+        self.publisher._save("test-job", state)
+        self.ffmpeg_mock.reset_mock()
+        ready, raw, sha, duration = self.publisher._original_snapshot("test-job", self.job, self.job_data, state)
+        self.assertEqual(ready, raw)
+        self.assertEqual(ready.read_bytes(), self.source.read_bytes())
+        self.assertEqual(sha, deendub.file_sha256(self.source))
+        self.ffmpeg_mock.assert_not_called()
+
+    def test_incompatible_original_uses_local_portable_encode_and_hashes_encoded_bytes(self):
+        state = {}
+        self.publisher._save("test-job", state)
+        self.probe.stop()
+        with patch.object(deendub, "probe_video", side_effect=[deendub.UnsupportedVideo("VP9"), 9.8]):
+            ready, raw, sha, duration = self.publisher._original_snapshot("test-job", self.job, self.job_data, state)
+        self.probe.start()
+        self.assertNotEqual(ready, raw)
+        self.assertEqual(sha, deendub.file_sha256(ready))
+        self.assertEqual(duration, 9.8)
+        command = self.ffmpeg_mock.call_args.args[0]
+        self.assertIn("libx264", command)
+        self.assertIn("aac", command)
+        self.assertIn("+faststart", command)
+        self.assertNotIn("dub_track.wav", " ".join(command))
+
+    def test_matching_map_is_bound_to_source_upload(self):
+        self.job_data["flex_plan"] = [{"a": 0, "b": 10, "f": 1, "hold": 0}]
+        self.assertEqual(self.run_publish()["state"], "published")
+        self.assertEqual(self.remote.source_details["time_map"], self.job_data["flex_plan"])
 
     def test_repeat_click_is_single_worker_and_conflicting_metadata_rejected(self):
         self.remote.gate = threading.Event()
@@ -326,6 +431,72 @@ class ServerConcurrencyTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(HttpError) as caught:
                 context[name](*args)
             self.assertEqual(caught.exception.status_code, 409)
+
+
+class TimingMetadataTests(unittest.TestCase):
+    def test_map_validation_rejects_wrong_timeline_gaps_and_nonfinite_values(self):
+        valid = [{"a": 0, "b": 2, "f": 1.5, "hold": .5},
+                 {"a": 2, "b": 10, "f": 1, "hold": 0}]
+        self.assertEqual(deendub.validated_time_map(valid, 10, 11.5), valid)
+        self.assertIsNone(deendub.validated_time_map(valid, 9, 11.5))
+        self.assertIsNone(deendub.validated_time_map(valid, 10, 20))
+        self.assertIsNone(deendub.validated_time_map([{"a": 1, "b": 10, "f": 1, "hold": 0}], 10, 9))
+        self.assertIsNone(deendub.validated_time_map([{"a": 0, "b": 10, "f": float("nan"), "hold": 0}], 10, 10))
+
+    def test_historical_run_never_inherits_mutable_current_plan(self):
+        current = [{"a": 0, "b": 10, "f": 2, "hold": 0}]
+        saved = [{"a": 0, "b": 10, "f": 1, "hold": 0}]
+        data = {"direction": "ar-en", "flex_plan": current,
+                "runs": [{"id": 1, "outputs": ["runs/1/output/a.mp4"]},
+                         {"id": 2, "outputs": ["runs/2/output/a.mp4"], "flex_plan": saved, "direction": "en-ar"}]}
+        self.assertIsNone(deendub.output_context(".", data, "runs/1/output/a.mp4", "abc")["flex_plan"])
+        self.assertEqual(deendub.output_context(".", data, "runs/2/output/a.mp4", "abc"),
+                         {"direction": "en-ar", "flex_plan": saved})
+
+    def test_current_legacy_map_requires_active_latest_snapshot_hash(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "runs/2/output/a.mp4"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"same")
+            plan = [{"a": 0, "b": 10, "f": 1, "hold": 0}]
+            data = {"direction": "ar-en", "flex_plan": plan, "active_run": 2,
+                    "runs": [{"id": 2, "status": "done", "outputs": ["runs/2/output/a.mp4"]}]}
+            self.assertEqual(deendub.output_context(root, data, "output/a.mp4",
+                             deendub.file_sha256(archive))["flex_plan"], plan)
+            self.assertIsNone(deendub.output_context(root, data, "output/a.mp4", "wrong")["flex_plan"])
+            data["runs"].append({"id": 3, "status": "error", "kind": "render", "outputs": []})
+            self.assertIsNone(deendub.output_context(root, data, "output/a.mp4",
+                              deendub.file_sha256(archive))["flex_plan"])
+            data["runs"][0]["flex_plan"] = plan
+            self.assertEqual(deendub.output_context(root, data, "output/a.mp4",
+                             deendub.file_sha256(archive))["flex_plan"], plan)
+            data["active_run"] = 1
+            self.assertIsNone(deendub.output_context(root, data, "output/a.mp4",
+                              deendub.file_sha256(archive))["flex_plan"])
+
+    def test_run_snapshot_and_activation_preserve_map_direction_and_duration(self):
+        from dubber import runs
+        with tempfile.TemporaryDirectory() as temporary:
+            class Job:
+                dir = Path(temporary)
+                units = [{"en": "test"}]
+                data = {"outputs": [], "direction": "en-ar", "duration": 10,
+                        "flex_plan": [{"a": 0, "b": 10, "f": 2, "hold": 0}]}
+                def save(self):
+                    pass
+            job = Job()
+            record = {"id": 1, "outputs": [], "config": {}, "status": "done"}
+            job.data["runs"] = [record]
+            runs.snapshot(job, record)
+            job.data.update(direction="ar-en", duration=20, flex_plan=[{"wrong": True}])
+            runs.activate(job, 1)
+            self.assertEqual(job.data["direction"], "en-ar")
+            self.assertEqual(job.data["duration"], 10)
+            self.assertEqual(job.data["flex_plan"], [{"a": 0, "b": 10, "f": 2, "hold": 0}])
+            del record["flex_plan"]
+            runs.activate(job, 1)
+            self.assertNotIn("flex_plan", job.data)
 
 
 if __name__ == "__main__":

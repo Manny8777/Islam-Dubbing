@@ -20,6 +20,7 @@ import requests
 
 BASE = "https://deendub.com"
 MAX_VIDEO = 300 * 1024 * 1024
+MAX_SOURCE = 1024 * 1024 * 1024
 ACTIVE = {"queued", "validating", "uploading", "publishing"}
 
 
@@ -27,6 +28,10 @@ class PublishError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.status = status
+
+
+class UnsupportedVideo(PublishError):
+    """Valid media that needs a portable MP4 encode before browser playback."""
 
 
 def require_local_request(host, origin, client_host):
@@ -64,6 +69,82 @@ def checked_output(job_dir, outputs, selected, workspace):
     return file
 
 
+def checked_source(job_dir, selected, workspace):
+    if not isinstance(selected, str) or not selected.strip():
+        raise PublishError("The original source video is missing. Restore it before publishing both languages.")
+    root, directory = Path(workspace).resolve(), Path(job_dir).resolve()
+    file = (directory / selected).resolve()
+    if root not in directory.parents or directory not in file.parents:
+        raise PublishError("The original source video is outside this video's folder.")
+    if not file.is_file() or not 0 < file.stat().st_size <= MAX_SOURCE:
+        raise PublishError("The original source video must exist and be no larger than 1 GB.")
+    return file
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as file:
+        while chunk := file.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def output_context(job_dir, job_data, selected, output_hash):
+    """Only use a timing map that belongs to the selected finished video."""
+    records = job_data.get("runs") or []
+    relative = selected.replace("\\", "/")
+    archived = next((r for r in records if relative in r.get("outputs", [])), None)
+    if archived:
+        return {"direction": archived.get("direction", job_data.get("direction", "ar-en")),
+                "flex_plan": archived.get("flex_plan")}
+    context = {"direction": job_data.get("direction", "ar-en"), "flex_plan": None}
+    if not relative.startswith("output/"):
+        return context
+    if not records:
+        context["flex_plan"] = job_data.get("flex_plan")
+        return context
+    completed = [r for r in records if r.get("status") == "done" and r.get("outputs")]
+    if not completed:
+        return context
+    latest = max(completed, key=lambda r: int(r["id"]))
+    if latest["id"] != job_data.get("active_run"):
+        return context
+    matching = next((p for p in latest.get("outputs", []) if Path(p).name == Path(selected).name), None)
+    if not matching:
+        return context
+    base = Path(job_dir).resolve()
+    archive = (base / matching).resolve()
+    if base not in archive.parents or not archive.is_file() or file_sha256(archive) != output_hash:
+        return context
+    if "flex_plan" not in latest and any(int(r["id"]) > int(latest["id"]) for r in records):
+        # An unsuccessful newer attempt may have overwritten the mutable working map.
+        # Its older MP4 can still match perfectly, so the media hash alone is insufficient.
+        return context
+    return {"direction": latest.get("direction", context["direction"]),
+            "flex_plan": latest.get("flex_plan", job_data.get("flex_plan"))}
+
+
+def validated_time_map(plan, source_duration, final_duration):
+    if not isinstance(plan, list) or not 1 <= len(plan) <= 1000:
+        return None
+    result, end, mapped = [], 0.0, 0.0
+    for part in plan:
+        if not isinstance(part, dict):
+            return None
+        try:
+            a, b, factor, hold = (float(part[k]) for k in ("a", "b", "f", "hold"))
+        except (ValueError, TypeError, KeyError):
+            return None
+        if (not all(math.isfinite(n) for n in (a, b, factor, hold))
+                or a < 0 or b <= a or factor <= 0 or hold < 0 or abs(a - end) > .05):
+            return None
+        result.append({"a": a, "b": b, "f": factor, "hold": hold})
+        end, mapped = b, mapped + (b - a) * factor + hold
+    if abs(end - source_duration) > .05 or abs(mapped - final_duration) > 1:
+        return None
+    return result
+
+
 def metadata(body):
     title, description = body.get("title"), body.get("description", "")
     if not isinstance(title, str) or not title.strip() or len(title.strip()) > 140:
@@ -86,12 +167,13 @@ def probe_video(path):
         audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
         if not math.isfinite(duration) or not 0 < duration <= 86400:
             raise ValueError()
-        if "mp4" not in data.get("format", {}).get("format_name", "").split(","):
+        if not video or not audio:
             raise ValueError()
-        if video.get("codec_name") != "h264" or audio.get("codec_name") != "aac":
-            raise PublishError("Export an MP4 with H.264 video and AAC audio for reliable phone playback.")
+        if ("mp4" not in data.get("format", {}).get("format_name", "").split(",")
+                or video.get("codec_name") != "h264" or audio.get("codec_name") != "aac"):
+            raise UnsupportedVideo("Export an MP4 with H.264 video and AAC audio for reliable phone playback.")
         if video.get("pix_fmt") not in {"yuv420p", "yuvj420p"}:
-            raise PublishError("Export the video using standard 8-bit H.264 for phone playback.")
+            raise UnsupportedVideo("Export the video using standard 8-bit H.264 for phone playback.")
         return duration
     except PublishError:
         raise
@@ -278,9 +360,9 @@ class Publisher:
             thread.start()
             return self.status(job_id)
 
-    def _snapshot(self, job_id, output):
+    def _snapshot(self, job_id, output, prefix=""):
         directory = self._directory(job_id)
-        staging = directory / "copying.mp4"
+        staging = directory / (prefix + "copying.mp4")
         before = output.stat()
         digest = hashlib.sha256()
         with output.open("rb") as source, staging.open("wb") as target:
@@ -294,9 +376,36 @@ class Publisher:
             staging.unlink(missing_ok=True)
             raise PublishError("This output changed during publishing. Wait for its render to finish, then retry.", 409)
         sha = digest.hexdigest()
-        final = directory / (sha + ".mp4")
+        final = directory / (prefix + sha + ".mp4")
         os.replace(staging, final)
         return final, sha
+
+    def _original_snapshot(self, job_id, job_dir, job_data, state):
+        source = checked_source(job_dir, job_data.get("source"), self.workspace)
+        snapshot, sha = self._snapshot(job_id, source, "original-")
+        raw_snapshot = snapshot
+        try:
+            duration = probe_video(snapshot)
+        except UnsupportedVideo:
+            self._save(job_id, state, message="Preparing the original video for phone playback")
+            snapshot = raw_snapshot.with_name(raw_snapshot.stem + "-phone.mp4")
+            if not snapshot.is_file():
+                staging = snapshot.with_name(snapshot.stem + "-encoding.mp4")
+                try:
+                    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(raw_snapshot),
+                                    "-map", "0:v:0", "-map", "0:a:0", "-c:v", "libx264", "-preset", "fast",
+                                    "-crf", "18", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                                    "-c:a", "aac", "-b:a", "192k", "-threads", "2", "-movflags", "+faststart",
+                                    str(staging)], check=True, capture_output=True, timeout=1800)
+                    os.replace(staging, snapshot)
+                except (OSError, subprocess.SubprocessError):
+                    staging.unlink(missing_ok=True)
+                    raise PublishError("The original video could not be prepared for phone playback. Click Retry.")
+            duration = probe_video(snapshot)
+            sha = file_sha256(snapshot)
+        if not 0 < snapshot.stat().st_size <= MAX_SOURCE:
+            raise PublishError("The original video prepared for playback exceeds the 1 GB upload limit.")
+        return snapshot, raw_snapshot, sha, duration
 
     def _run(self, job_id, job_dir, job_data, output, state, token):
         remote = None
@@ -304,10 +413,18 @@ class Publisher:
             self._save(job_id, state, state="validating", progress=.01, message="Checking the finished video")
             snapshot, sha = self._snapshot(job_id, output)
             duration = probe_video(snapshot)
-            source_lang, target_lang = ("en", "ar") if job_data.get("direction") == "en-ar" else ("ar", "en")
+            context = output_context(job_dir, job_data, state["path"], sha)
+            source_lang, target_lang = ("en", "ar") if context["direction"] == "en-ar" else ("ar", "en")
+            original, original_raw, original_sha, original_duration = self._original_snapshot(
+                job_id, job_dir, job_data, state)
+            time_map = validated_time_map(context.get("flex_plan"), original_duration, duration)
             previous = state.pop("_previous", {})
             if previous.get("sha256") == sha:
                 for key in ("upload", "parts"):
+                    if previous.get(key):
+                        state[key] = previous[key]
+            if previous.get("source_sha256") == original_sha:
+                for key in ("source_upload", "source_parts"):
                     if previous.get(key):
                         state[key] = previous[key]
             old_snapshot = previous.get("snapshot")
@@ -315,7 +432,10 @@ class Publisher:
                 old_path = self._directory(job_id) / old_snapshot
                 if old_path != snapshot:
                     old_path.unlink(missing_ok=True)
-            state.update(sha256=sha, snapshot=snapshot.name, size=snapshot.stat().st_size)
+            state.update(sha256=sha, snapshot=snapshot.name, size=snapshot.stat().st_size,
+                         source_sha256=original_sha, source_snapshot=original.name,
+                         source_raw_snapshot=original_raw.name, source_size=original.stat().st_size,
+                         source_duration_s=original_duration)
             self._save(job_id, state)
             remote = self.remote_factory(token)
             subtitle = subtitles_for(job_dir, job_data.get("outputs", []), target_lang, self.workspace)
@@ -331,6 +451,7 @@ class Publisher:
             dub_id = dub["id"]
             prefix = "/api/dubs/" + dub_id
             self._save(job_id, state, dub_id=dub_id, url=initialized["published_url"])
+            self._source(remote, dub_id, original, time_map, job_id, state)
             if dub.get("status") != "done":
                 if not dub.get("video_url"):
                     self._video(remote, prefix, initialized, snapshot, job_id, state)
@@ -356,12 +477,16 @@ class Publisher:
                     remote.call("POST", f"/api/admin/dubs/{dub_id}/details",
                                 {"title": state["title"], "description": state["description"]})
             self._save(job_id, state, state="published", progress=1, message="Published to DeenDub", error=None,
-                       upload=None, parts=None)
+                       upload=None, parts=None, source_upload=None, source_parts=None)
             snapshot.unlink(missing_ok=True)
+            original.unlink(missing_ok=True)
+            original_raw.unlink(missing_ok=True)
         except PublishError as exc:
             if exc.status == 410:
                 state.pop("upload", None)
                 state.pop("parts", None)
+                state.pop("source_upload", None)
+                state.pop("source_parts", None)
             self._save(job_id, state, state="error", message="Publishing needs another try",
                        error=redact(exc, token))
         except Exception:
@@ -370,6 +495,51 @@ class Publisher:
         finally:
             if remote:
                 remote.close()
+
+    def _source(self, remote, dub_id, snapshot, time_map, job_id, state):
+        prefix = f"/api/admin/imports/{dub_id}/source"
+        details = {"sha256": state["source_sha256"], "size": state["source_size"],
+                   "duration_s": state["source_duration_s"], "content_type": "video/mp4"}
+        if time_map:
+            details["time_map"] = time_map
+        binding = {"prefix": prefix, **details}
+        upload, parts = state.get("source_upload"), state.get("source_parts") or []
+        if upload and upload.get("_binding") != binding:
+            upload, parts = None, []
+            self._save(job_id, state, source_upload=None, source_parts=[])
+        complete = False
+        if upload:
+            status = remote.call("POST", prefix + "/status", {"token": upload["token"]})
+            if status.get("attached"):
+                return
+            complete = status.get("complete", False)
+        else:
+            upload = remote.call("POST", prefix, details)
+            if upload.get("existing") and upload.get("complete"):
+                return
+            upload["_binding"] = binding
+            self._save(job_id, state, source_upload=upload, source_parts=[])
+        if not complete:
+            part_size, count = upload["part_size"], upload["part_count"]
+            if (not isinstance(part_size, int) or not 1024 * 1024 <= part_size <= 10 * 1024 * 1024
+                    or count != math.ceil(state["source_size"] / part_size)):
+                raise PublishError("DeenDub returned an invalid original-video upload size.", 502)
+            done = {p["partNumber"] for p in parts}
+            with snapshot.open("rb") as source:
+                for number in range(1, count + 1):
+                    source.seek((number - 1) * part_size)
+                    chunk = source.read(part_size)
+                    if number not in done:
+                        result = remote.call("PUT", prefix + f"/part/{number}", data=chunk,
+                                             headers={"x-upload-token": upload["token"],
+                                                      "Content-Type": "application/octet-stream"})
+                        parts.append({"partNumber": number, "etag": result["etag"]})
+                    self._save(job_id, state, state="uploading", progress=.05 + .2 * number / count,
+                               message=f"Uploading original video · {number} of {count}", source_parts=parts)
+        result = remote.call("POST", prefix + "/complete",
+                             {"token": upload["token"], "parts": sorted(parts, key=lambda p: p["partNumber"])})
+        if not result.get("attached"):
+            raise PublishError("The original video is not attached yet. Click Retry to finish both languages.", 502)
 
     def _video(self, remote, prefix, initialized, snapshot, job_id, state):
         revision = initialized["renderer_revision"]
@@ -406,7 +576,7 @@ class Publisher:
                                              headers={"x-upload-token": upload["token"],
                                                       "Content-Type": "application/octet-stream"})
                         parts.append({"partNumber": number, "etag": result["etag"]})
-                    self._save(job_id, state, state="uploading", progress=.05 + .85 * number / count,
+                    self._save(job_id, state, state="uploading", progress=.25 + .65 * number / count,
                                message=f"Uploading video · {number} of {count}", parts=parts)
             remote.call("POST", prefix + "/upload/finish", {"token": upload["token"],
                                                            "parts": sorted(parts, key=lambda p: p["partNumber"])})
