@@ -1,6 +1,14 @@
 # Islamic Talk Dubbing (Arabic → English, fully local)
 
-Dub Arabic lectures and short clips into English on your own gaming GPU. No per-minute API fees, and nothing leaves your PC.
+Dub Arabic lectures and short clips into English on your own gaming GPU. Local engines have no per-minute API fees. Optional cloud models and publishing send only the content needed for those features.
+
+## Publish to DeenDub
+
+On a finished video's **Output** screen, edit its title and description, then click **Publish to DeenDub**. The studio uploads the finished MP4 unchanged, adds a thumbnail and translated captions, and shows a **View on DeenDub** link. No new dubbing job runs.
+
+Publishing uses the server's `DEENDUB_ADMIN_TOKEN` environment variable or a private `.deendub-publish.json` containing `admin_token`. Keep that file private; it and `.deendub-publish-state/` are excluded from Git and are not served to the browser. This computer is configured to publish to `https://deendub.com`.
+
+Leave the server running during upload. You can leave the page and return to see progress; after a server interruption, click **Retry publishing**. Publishing identical video bytes again reuses the existing library item and saves edited title/description. A newly rendered file creates a new item. Finished videos must be H.264/AAC MP4, up to 300 MiB. Publishing is available only through the studio's localhost address on this computer.
 
 ```
 video ─► Whisper ×2 ─► speaker turns ─► Arabic proofreading ─► translate (+2nd opinion) ─► YOU REVIEW ─► TTS ─► ffmpeg

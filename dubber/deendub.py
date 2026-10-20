@@ -1,0 +1,414 @@
+"""Publish finished local outputs to DeenDub. No generation/provider API calls.
+
+Credentials and resumable upload checkpoints live outside the public workspace.
+The web API only receives a deliberately small, credential-free status object.
+"""
+import copy
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+import time
+from urllib.parse import urlsplit
+import uuid
+
+import requests
+
+BASE = "https://deendub.com"
+MAX_VIDEO = 300 * 1024 * 1024
+ACTIVE = {"queued", "validating", "uploading", "publishing"}
+
+
+class PublishError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def require_local_request(host, origin, client_host):
+    """Only the local studio itself may invoke the credentialed publishing API."""
+    try:
+        host_url = urlsplit("http://" + (host or ""))
+        if (host_url.hostname not in {"localhost", "127.0.0.1", "::1"}
+                or host_url.username or host_url.password or host_url.path
+                or host_url.query or host_url.fragment):
+            raise ValueError()
+        host_port = host_url.port or 80
+        if client_host not in {"127.0.0.1", "::1"}:
+            raise ValueError()
+        if origin is not None:
+            origin_url = urlsplit(origin)
+            if (origin_url.scheme != "http" or origin_url.netloc != host_url.netloc
+                    or origin_url.path or origin_url.query or origin_url.fragment
+                    or (origin_url.port or 80) != host_port):
+                raise ValueError()
+    except (ValueError, TypeError):
+        raise PublishError("Open the studio on this computer to publish to DeenDub.", 403)
+
+
+def checked_output(job_dir, outputs, selected, workspace):
+    if not isinstance(selected, str) or selected not in outputs:
+        raise PublishError("Choose one of this video's finished MP4 outputs.")
+    root, directory = Path(workspace).resolve(), Path(job_dir).resolve()
+    file = (directory / selected).resolve()
+    if root not in directory.parents or directory not in file.parents:
+        raise PublishError("The output file is outside this video's folder.")
+    if not file.is_file() or file.suffix.lower() != ".mp4":
+        raise PublishError("The selected output must be an existing MP4 video.")
+    if not 0 < file.stat().st_size <= MAX_VIDEO:
+        raise PublishError("Finished videos must be no larger than 300 MB.")
+    return file
+
+
+def metadata(body):
+    title, description = body.get("title"), body.get("description", "")
+    if not isinstance(title, str) or not title.strip() or len(title.strip()) > 140:
+        raise PublishError("Enter a video title of up to 140 characters.")
+    if not isinstance(description, str) or len(description.strip()) > 10000:
+        raise PublishError("The description must be no longer than 10,000 characters.")
+    return {"path": body.get("path"), "title": title.strip(), "description": description.strip()}
+
+
+def probe_video(path):
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "format=duration,format_name:stream=codec_type,codec_name,pix_fmt", "-of", "json", str(path)],
+            capture_output=True, check=True, timeout=45)
+        data = json.loads(result.stdout)
+        duration = float(data.get("format", {}).get("duration", 0))
+        streams = data.get("streams", [])
+        video = next((s for s in streams if s.get("codec_type") == "video"), {})
+        audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
+        if not math.isfinite(duration) or not 0 < duration <= 86400:
+            raise ValueError()
+        if "mp4" not in data.get("format", {}).get("format_name", "").split(","):
+            raise ValueError()
+        if video.get("codec_name") != "h264" or audio.get("codec_name") != "aac":
+            raise PublishError("Export an MP4 with H.264 video and AAC audio for reliable phone playback.")
+        if video.get("pix_fmt") not in {"yuv420p", "yuvj420p"}:
+            raise PublishError("Export the video using standard 8-bit H.264 for phone playback.")
+        return duration
+    except PublishError:
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, StopIteration):
+        raise PublishError("The finished video could not be checked. Confirm that FFmpeg is installed and the MP4 plays.")
+
+
+def subtitles_for(job_dir, outputs, target_lang, workspace):
+    """Use the selected output's subtitle sibling, never a newer mutable transcript."""
+    # The renderer keeps logical names: `en` is the translated track even for en-ar.
+    selected = "subs_en.srt"
+    names = [p for p in outputs if isinstance(p, str) and Path(p).name == selected]
+    if not names:
+        return None
+    directory = Path(job_dir).resolve()
+    if Path(workspace).resolve() not in directory.parents:
+        raise PublishError("The video folder is outside the workspace.")
+    file = (directory / names[0]).resolve()
+    if directory not in file.parents or not file.is_file() or file.stat().st_size > 500 * 1024:
+        raise PublishError("The subtitle file is missing or too large.")
+    text = file.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+    text = re.sub(r"(\d\d:\d\d:\d\d),(\d{3})", r"\1.\2", text)
+    return "WEBVTT\n\n" + text.strip() + "\n"
+
+
+def redact(message, token=""):
+    message = str(message)
+    if token:
+        message = message.replace(token, "[redacted]")
+    message = re.sub(r"https?://[^\s]+", "[remote request]", message)
+    return message[:450]
+
+
+class Remote:
+    def __init__(self, token, session=None):
+        self.token = token
+        self.session = session or requests.Session()
+
+    def call(self, method, path, body=None, data=None, headers=None):
+        if not path.startswith("/api/"):
+            raise PublishError("The publishing service returned an invalid endpoint.", 502)
+        auth_headers = {"Authorization": "Bearer " + self.token, "Origin": BASE,
+                        "User-Agent": "DeenDub-Local-Publisher/1.0", **(headers or {})}
+        return self._request(method, BASE + path, body, data, auth_headers, True)
+
+    def upload_thumbnail(self, target, data):
+        url = target.get("url", "")
+        parsed = urlsplit(url)
+        # A signed R2 upload is allowed, but never send the admin bearer to that host.
+        if (parsed.scheme != "https" or parsed.username or parsed.password
+                or parsed.port not in {None, 443}
+                or not (parsed.hostname == "deendub.com"
+                        or (parsed.hostname or "").endswith(".r2.cloudflarestorage.com"))):
+            raise PublishError("The publishing service returned an invalid upload address.", 502)
+        self._request("PUT", url, None, data, {"Content-Type": "image/jpeg", "Origin": BASE,
+                      "User-Agent": "DeenDub-Local-Publisher/1.0"}, False)
+
+    def _request(self, method, url, body, data, headers, expect_json):
+        for attempt in range(3):
+            try:
+                response = self.session.request(method, url, json=body, data=data, headers=headers,
+                                                timeout=(10, 120), allow_redirects=False)
+            except requests.RequestException:
+                if attempt < 2:
+                    time.sleep(1 + attempt)
+                    continue
+                raise PublishError("Could not reach DeenDub. Click Retry to continue the saved upload.", 502)
+            try:
+                if response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
+                    time.sleep(1 + attempt)
+                    continue
+                if not 200 <= response.status_code < 300:
+                    status = response.status_code
+                    if status in {401, 403}:
+                        text = "DeenDub publishing credentials were not accepted. Check the server's publishing configuration."
+                    elif status == 410:
+                        text = "The upload session expired. Click Retry to start a new upload."
+                    else:
+                        try:
+                            detail = response.json()
+                            detail = detail.get("error", detail.get("message", ""))
+                            if isinstance(detail, dict):
+                                detail = detail.get("message", "")
+                        except (ValueError, AttributeError):
+                            detail = ""
+                        text = f"DeenDub returned {status}." + (" " + redact(detail, self.token) if detail else "")
+                    raise PublishError(text, status)
+                if not expect_json:
+                    return None
+                try:
+                    return response.json()
+                except ValueError:
+                    raise PublishError("DeenDub returned an incomplete response. Click Retry to check its saved progress.", 502)
+            finally:
+                response.close()
+
+    def close(self):
+        self.session.close()
+
+
+class Publisher:
+    def __init__(self, root, workspace, remote_factory=Remote):
+        self.root, self.workspace = Path(root), Path(workspace)
+        self.storage = self.root / ".deendub-publish-state"
+        self.remote_factory = remote_factory
+        self.lock = threading.RLock()
+        self.threads = {}
+
+    def _token(self):
+        token = os.environ.get("DEENDUB_ADMIN_TOKEN", "").strip()
+        if not token:
+            try:
+                config = json.loads((self.root / ".deendub-publish.json").read_text(encoding="utf-8-sig"))
+                token = str(config.get("admin_token") or "").strip()
+            except (OSError, ValueError, AttributeError):
+                pass
+        if not token:
+            raise PublishError("DeenDub publishing is not configured on this computer.", 503)
+        return token
+
+    def _directory(self, job_id):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id or ""):
+            raise PublishError("Invalid video identifier.")
+        directory = self.storage / job_id
+        if self.root.resolve() not in directory.resolve().parents:
+            raise PublishError("Invalid publishing storage.")
+        return directory
+
+    def _read(self, job_id):
+        try:
+            return json.loads((self._directory(job_id) / "state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"state": "idle", "progress": 0, "message": "Ready to publish"}
+
+    def _save(self, job_id, record, **changes):
+        with self.lock:
+            record.update(changes, updated_at=time.time())
+            directory = self._directory(job_id)
+            directory.mkdir(parents=True, exist_ok=True)
+            file = directory / ("state." + uuid.uuid4().hex + ".tmp")
+            file.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+            file.chmod(0o600)
+            os.replace(file, directory / "state.json")
+
+    def status(self, job_id):
+        with self.lock:
+            state = self._read(job_id)
+            if state["state"] in ACTIVE and not self.threads.get(job_id, threading.Thread()).is_alive():
+                state = {**state, "state": "error", "error": "Publishing was interrupted. Click Retry to continue.",
+                         "message": "Upload saved for retry"}
+            fields = ("state", "progress", "message", "error", "url", "dub_id", "path", "title",
+                      "description", "updated_at")
+            public = {key: state[key] for key in fields if key in state}
+            try:
+                self._token()
+                public["configured"] = True
+            except PublishError:
+                public["configured"] = False
+            return public
+
+    def active(self, job_id):
+        with self.lock:
+            thread = self.threads.get(job_id)
+            return bool(thread and thread.is_alive())
+
+    def start(self, job_id, job_dir, job_data, body):
+        values = metadata(body)
+        output = checked_output(job_dir, job_data.get("outputs", []), values["path"], self.workspace)
+        token = self._token()
+        with self.lock:
+            if self.active(job_id):
+                old = self._read(job_id)
+                if any(old.get(k) != v for k, v in values.items()):
+                    raise PublishError("This video is already being published. Wait for it to finish.", 409)
+                return self.status(job_id)
+            previous = self._read(job_id)
+            # Keep the previous checkpoint privately while checking the exact new bytes.
+            state = {**values, "state": "queued", "progress": 0, "message": "Preparing to publish",
+                     "_previous": previous}
+            self._save(job_id, state)
+            thread = threading.Thread(target=self._run, args=(job_id, Path(job_dir), copy.deepcopy(job_data),
+                                      output, state, token), daemon=True, name=f"publish-{job_id[:32]}")
+            self.threads[job_id] = thread
+            thread.start()
+            return self.status(job_id)
+
+    def _snapshot(self, job_id, output):
+        directory = self._directory(job_id)
+        staging = directory / "copying.mp4"
+        before = output.stat()
+        digest = hashlib.sha256()
+        with output.open("rb") as source, staging.open("wb") as target:
+            while chunk := source.read(1024 * 1024):
+                target.write(chunk)
+                digest.update(chunk)
+            target.flush()
+            os.fsync(target.fileno())
+        after = output.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            staging.unlink(missing_ok=True)
+            raise PublishError("This output changed during publishing. Wait for its render to finish, then retry.", 409)
+        sha = digest.hexdigest()
+        final = directory / (sha + ".mp4")
+        os.replace(staging, final)
+        return final, sha
+
+    def _run(self, job_id, job_dir, job_data, output, state, token):
+        remote = None
+        try:
+            self._save(job_id, state, state="validating", progress=.01, message="Checking the finished video")
+            snapshot, sha = self._snapshot(job_id, output)
+            duration = probe_video(snapshot)
+            source_lang, target_lang = ("en", "ar") if job_data.get("direction") == "en-ar" else ("ar", "en")
+            previous = state.pop("_previous", {})
+            if previous.get("sha256") == sha:
+                for key in ("upload", "parts"):
+                    if previous.get(key):
+                        state[key] = previous[key]
+            old_snapshot = previous.get("snapshot")
+            if isinstance(old_snapshot, str) and re.fullmatch(r"[a-f0-9]{64}\.mp4", old_snapshot):
+                old_path = self._directory(job_id) / old_snapshot
+                if old_path != snapshot:
+                    old_path.unlink(missing_ok=True)
+            state.update(sha256=sha, snapshot=snapshot.name, size=snapshot.stat().st_size)
+            self._save(job_id, state)
+            remote = self.remote_factory(token)
+            subtitle = subtitles_for(job_dir, job_data.get("outputs", []), target_lang, self.workspace)
+            payload = {"sha256": sha, "external_id": f"local:{job_id}:{sha[:20]}",
+                       "title": state["title"], "description": state["description"], "duration_s": duration,
+                       "source_lang": source_lang, "target_lang": target_lang}
+            if job_data.get("source_url"):
+                payload["source_url"] = job_data["source_url"]
+            if subtitle:
+                payload["subtitles_vtt"] = subtitle
+            initialized = remote.call("POST", "/api/admin/imports", payload)
+            dub = initialized["dub"]
+            dub_id = dub["id"]
+            prefix = "/api/dubs/" + dub_id
+            self._save(job_id, state, dub_id=dub_id, url=initialized["published_url"])
+            if dub.get("status") != "done":
+                if not dub.get("video_url"):
+                    self._video(remote, prefix, initialized, snapshot, job_id, state)
+                if not dub.get("thumb_url"):
+                    self._save(job_id, state, state="uploading", progress=.94, message="Adding the video thumbnail")
+                    image = self._directory(job_id) / "thumbnail.jpg"
+                    try:
+                        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(min(2, duration / 3)),
+                                        "-i", str(snapshot), "-frames:v", "1", "-vf",
+                                        "scale=480:-2", "-q:v", "3", str(image)], check=True,
+                                       capture_output=True, timeout=45)
+                    except (OSError, subprocess.SubprocessError):
+                        raise PublishError("The thumbnail could not be generated. Click Retry to finish publishing.")
+                    target = remote.call("POST", prefix + "/upload", {"kind": "thumb", "render_generation": None})
+                    remote.upload_thumbnail(target, image.read_bytes())
+                    remote.call("POST", prefix + "/complete", {"kind": "thumb", "render_generation": None})
+                    image.unlink(missing_ok=True)
+                self._save(job_id, state, state="publishing", progress=.98, message="Adding to the public library")
+                remote.call("POST", f"/api/admin/dubs/{dub_id}/publish",
+                            {"title": state["title"], "description": state["description"]})
+            else:
+                if dub.get("title") != state["title"] or (dub.get("description") or "") != state["description"]:
+                    remote.call("POST", f"/api/admin/dubs/{dub_id}/details",
+                                {"title": state["title"], "description": state["description"]})
+            self._save(job_id, state, state="published", progress=1, message="Published to DeenDub", error=None,
+                       upload=None, parts=None)
+            snapshot.unlink(missing_ok=True)
+        except PublishError as exc:
+            if exc.status == 410:
+                state.pop("upload", None)
+                state.pop("parts", None)
+            self._save(job_id, state, state="error", message="Publishing needs another try",
+                       error=redact(exc, token))
+        except Exception:
+            self._save(job_id, state, state="error", message="Publishing needs another try",
+                       error="Publishing could not finish. Your local video is safe. Click Retry to continue.")
+        finally:
+            if remote:
+                remote.close()
+
+    def _video(self, remote, prefix, initialized, snapshot, job_id, state):
+        revision = initialized["renderer_revision"]
+        generation = initialized.get("render_generation")
+        upload = state.get("upload")
+        parts = state.get("parts") or []
+        complete = False
+        binding = {"renderer_revision": revision, "render_generation": generation, "prefix": prefix}
+        if upload and upload.get("_binding") != binding:
+            # Deployments can invalidate old sessions. Never keep retrying an old signed token.
+            upload, parts = None, []
+            self._save(job_id, state, upload=None, parts=[])
+        if upload:
+            result = remote.call("POST", prefix + "/upload/status", {"token": upload["token"]})
+            complete = result.get("complete", False)
+        else:
+            upload = remote.call("POST", prefix + "/upload",
+                                 {"kind": "video", "renderer_revision": revision, "render_generation": generation,
+                                  "multipart": True, "size": state["size"]})
+            upload["_binding"] = binding
+            self._save(job_id, state, upload=upload, parts=[])
+        if not complete:
+            part_size, count = upload["part_size"], upload["part_count"]
+            if (not isinstance(part_size, int) or not 1024 * 1024 <= part_size <= 20 * 1024 * 1024
+                    or count != math.ceil(state["size"] / part_size)):
+                raise PublishError("DeenDub returned an invalid upload size.", 502)
+            with snapshot.open("rb") as video:
+                done = {p["partNumber"] for p in parts}
+                for number in range(1, count + 1):
+                    video.seek((number - 1) * part_size)
+                    chunk = video.read(part_size)
+                    if number not in done:
+                        result = remote.call("PUT", prefix + f"/upload/part/{number}", data=chunk,
+                                             headers={"x-upload-token": upload["token"],
+                                                      "Content-Type": "application/octet-stream"})
+                        parts.append({"partNumber": number, "etag": result["etag"]})
+                    self._save(job_id, state, state="uploading", progress=.05 + .85 * number / count,
+                               message=f"Uploading video · {number} of {count}", parts=parts)
+            remote.call("POST", prefix + "/upload/finish", {"token": upload["token"],
+                                                           "parts": sorted(parts, key=lambda p: p["partNumber"])})
+        remote.call("POST", prefix + "/complete", {"kind": "video", "renderer_revision": revision,
+                                                  "render_generation": generation, "upload_token": upload["token"]})

@@ -20,13 +20,14 @@ import time
 import traceback
 import uuid
 from dataclasses import asdict
+from functools import wraps
 
 import uvicorn
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from dubber import checks, engines, pipeline, render, runs, system
+from dubber import checks, deendub, engines, pipeline, render, runs, system
 from dubber.backends import ChatLLM, SpeechWorker
 from dubber.config import ROOT, VOICE_ENGINES, WORKSPACE, Settings
 from dubber.pipeline import Job
@@ -43,6 +44,19 @@ CRITICAL = ("NEGATION", "إياك", "negation but the Arabic", "second model has
 
 app = FastAPI(title="Islamic Talk Dubbing")
 gpu = threading.Lock()          # one GPU-heavy thing at a time
+deendub_publisher = deendub.Publisher(ROOT, WORKSPACE)
+
+
+def preserve_publishing_output(fn):
+    """Serialize output mutations with publishing's initial snapshot reservation."""
+    @wraps(fn)
+    def guarded(*args, **kwargs):
+        job_id = args[0] if args else kwargs["job_id"]
+        with deendub_publisher.lock:
+            if deendub_publisher.active(job_id):
+                raise HTTPException(409, "Wait for this video's DeenDub publication to finish.")
+            return fn(*args, **kwargs)
+    return guarded
 
 
 # ------------------------------------------------------------------ background tasks
@@ -406,6 +420,7 @@ async def create_job(file: UploadFile = File(...), direction: str = Form("ar-en"
     return job_summary(job)
 
 
+@preserve_publishing_output
 def start_prepare(job_id, download_url=None):
     s = Settings.load()
 
@@ -553,6 +568,8 @@ def delete_job(job_id: str):
     t = tasks.get(job_id)
     if t and t.state in ("queued", "running"):
         raise HTTPException(409, "This job is still running.")
+    if deendub_publisher.active(job_id):
+        raise HTTPException(409, "Wait for this video's DeenDub publication to finish.")
     shutil.rmtree(job.dir)
     tasks.pop(job_id, None)
     return {"deleted": job_id}
@@ -630,6 +647,7 @@ def share_text(job_id: str):
 
 
 @app.put("/api/jobs/{job_id}/direction")
+@preserve_publishing_output
 def set_direction(job_id: str, body: dict = Body(...)):
     """Arabic -> English or English -> Arabic for this video; takes effect on the next run (from Transcribe)."""
     job = get_job(job_id)
@@ -654,6 +672,32 @@ def reveal(job_id: str, body: dict = Body(...)):
     else:
         subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(f.parent)])
     return {"ok": True}
+
+
+@app.get("/api/jobs/{job_id}/publish-deendub")
+def deendub_publish_status(job_id: str, request: Request):
+    try:
+        deendub.require_local_request(request.headers.get("host"), request.headers.get("origin"),
+                                     request.client.host if request.client else None)
+        get_job(job_id)
+        return deendub_publisher.status(job_id)
+    except deendub.PublishError as exc:
+        raise HTTPException(exc.status, str(exc))
+
+
+@app.post("/api/jobs/{job_id}/publish-deendub")
+def deendub_publish(job_id: str, request: Request, body: dict = Body(...)):
+    try:
+        deendub.require_local_request(request.headers.get("host"), request.headers.get("origin"),
+                                     request.client.host if request.client else None)
+        with deendub_publisher.lock:
+            job = get_job(job_id)
+            task = tasks.get(job_id)
+            if task and task.state in ("queued", "running"):
+                raise HTTPException(409, "Wait for this video's current task to finish before publishing.")
+            return deendub_publisher.start(job_id, job.dir, job.data, body)
+    except deendub.PublishError as exc:
+        raise HTTPException(exc.status, str(exc))
 
 
 @app.post("/api/jobs/{job_id}/detect-box")
@@ -878,6 +922,7 @@ def preview_stock_voice(body: dict = Body(...)):
 STEPS = pipeline.STEPS                       # transcribe, proofread, translate, voice (= dub)
 
 
+@preserve_publishing_output
 def start_run(job_id, kind, overrides=None, download_url=None, through=None):
     """kind: one step (transcribe / proofread / translate / voice), "full" (all four) or "render".
     through: the last step to run (default: the step itself, or every step for "full")."""
@@ -1013,6 +1058,7 @@ def save_panel(job_id: str, body: dict = Body(...)):
 
 
 @app.post("/api/jobs/{job_id}/runs/{rid}/activate")
+@preserve_publishing_output
 def activate_run(job_id: str, rid: int):
     job = get_job(job_id)
     t = tasks.get(job_id)
@@ -1037,6 +1083,7 @@ def edit_run(job_id: str, rid: int, body: dict = Body(...)):
 
 
 @app.delete("/api/jobs/{job_id}/runs/{rid}")
+@preserve_publishing_output
 def delete_run(job_id: str, rid: int):
     job = get_job(job_id)
     runs.delete(job, rid)

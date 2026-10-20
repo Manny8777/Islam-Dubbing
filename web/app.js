@@ -1014,7 +1014,7 @@ function bindDeenDubPublisher(j, vid) {
       const parsed = new URL(result.url);
       if (parsed.origin === "https://deendub.com") destination = parsed.href;
     } catch { /* No published video yet. */ }
-    link.hidden = !destination;
+    link.hidden = !destination || !matched;
     if (destination) link.href = destination;
     // Keep the clicked metadata after navigating away or reloading during an upload.
     if (matched && (busy || result.state === "published") && !submitting) {

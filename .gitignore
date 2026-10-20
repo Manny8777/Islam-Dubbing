@@ -16,6 +16,8 @@ samples/
 
 # secrets and local state
 settings.json
+.deendub-publish.json
+.deendub-publish-state/
 .env
 *.env
 app.log

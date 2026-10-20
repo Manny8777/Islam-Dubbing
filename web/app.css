@@ -389,6 +389,9 @@ details.edit textarea { width: 100%; margin-top: 6px; }
 #jobDir { padding: 2px 6px; border-radius: var(--r2); border: 1px solid var(--line2); background: var(--bg); color: inherit; font: inherit; }
 
 /* Finished output → public DeenDub library. */
+.jobwrap > .job, .outgrid > div, .outgrid .form, .outgrid .field { min-width: 0; }
+.outgrid .field input[type="text"] { min-width: 0; }
+.outgrid .field textarea { max-width: 100%; }
 .publish-deendub { border-top: 1px solid var(--line); padding-top: 18px; margin-top: 4px; }
 .publish-deendub-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .publish-deendub-actions .btn { min-height: 42px; text-decoration: none; }
@@ -397,3 +400,7 @@ details.edit textarea { width: 100%; margin-top: 6px; }
 .publish-deendub .hint { margin: 10px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
 .publish-deendub[data-state="published"] .hint { color: var(--accent); }
 .publish-deendub[data-state="error"] .hint { color: var(--crit); }
+@media (max-width: 820px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  header.top .pills { min-width: 0; overflow: hidden; }
+}
