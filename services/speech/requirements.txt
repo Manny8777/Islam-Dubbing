@@ -1,0 +1,12 @@
+# Speech engine (installed by install.bat / install.sh into its own environment).
+# PyTorch is installed first, from the CUDA index that matches the GPU (see install scripts).
+faster-whisper>=1.1
+kokoro>=0.9
+misaki[en]>=0.9
+soundfile
+numpy<2.3
+fastapi
+uvicorn
+python-multipart
+nvidia-cublas-cu12; sys_platform == "win32"
+nvidia-cudnn-cu12; sys_platform == "win32"

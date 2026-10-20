@@ -1,0 +1,10 @@
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart
+numpy
+soundfile
+requests
+yt-dlp
+anthropic
+arabic-reshaper
+python-bidi

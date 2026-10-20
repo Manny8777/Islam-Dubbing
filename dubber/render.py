@@ -1,0 +1,382 @@
+"""Subtitles (SRT + styled ASS) and the final ffmpeg mux."""
+import pathlib
+import re
+import subprocess
+
+from .checks import spoken
+
+
+def ts(t, ass=False):
+    h, r = divmod(max(0.0, t), 3600)
+    m, s = divmod(r, 60)
+    if ass:
+        return f"{int(h)}:{int(m):02d}:{s:05.2f}"
+    return f"{int(h):02d}:{int(m):02d}:{int(s):02d},{int(round((s % 1) * 1000)) % 1000:03d}"
+
+
+def chunks(text, n):
+    """Split text into n pieces of similar length, preferring breaks after punctuation."""
+    ws = text.split()
+    if n <= 1:
+        return [text]
+    if len(ws) < 2 * n:
+        return [" ".join(ws[i * len(ws) // n:(i + 1) * len(ws) // n]) for i in range(n)]
+    out, target, cur = [], len(text) / n, []
+    for i, w in enumerate(ws):
+        cur.append(w)
+        size = len(" ".join(cur))
+        left = len(ws) - i - 1
+        if len(out) < n - 1 and left >= n - 1 - len(out) and (
+                size >= target * 1.15 or (size >= target * 0.6 and re.search(r"[,.;:?!،؛؟]$", w))):
+            out.append(" ".join(cur))
+            cur = []
+    out.append(" ".join(cur))
+    return out + [""] * (n - len(out))
+
+
+def video_size(path):
+    w, h = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                    "stream=width,height", "-of", "csv=p=0:s=x", str(path)]).decode().strip().split("x")
+    return int(w), int(h)
+
+
+def video_fps(path):
+    r = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
+                                 "-of", "csv=p=0", str(path)]).decode().strip()
+    num, _, den = r.partition("/")
+    return float(num) / float(den or 1)
+
+
+def _atempo_chain(rate):
+    """atempo accepts 0.5-2.0 per stage; chain stages for anything outside."""
+    stages = []
+    while rate > 2.0:
+        stages.append(2.0)
+        rate /= 2.0
+    while rate < 0.5:
+        stages.append(0.5)
+        rate /= 0.5
+    stages.append(rate)
+    return ",".join(f"atempo={x:.5f}" for x in stages)
+
+
+def flex_filters(plan, fps, video_in="0:v", audio_ins=()):
+    """Retime the video (and any original-timeline audio inputs) segment by segment as planned by
+    pipeline.build_flex_track: each segment plays at factor f (f > 1 slower) and may end with a held frame."""
+    parts, vlabels = [], []
+    alabels = {a: [] for a in audio_ins}
+    for k, p in enumerate(plan):
+        hold = f",tpad=stop_mode=clone:stop_duration={p['hold']:.3f}" if p["hold"] else ""
+        parts.append(f"[{video_in}]trim=start={p['a']:.3f}:end={p['b']:.3f},setpts=(PTS-STARTPTS)*{p['f']:.5f}{hold}[fv{k}]")
+        vlabels.append(f"[fv{k}]")
+        for a in audio_ins:
+            pad = f",apad=pad_dur={p['hold']:.3f}" if p["hold"] else ""
+            tag = a.replace(":", "")
+            parts.append(f"[{a}]atrim=start={p['a']:.3f}:end={p['b']:.3f},asetpts=PTS-STARTPTS,"
+                         f"{_atempo_chain(1.0 / p['f'])}{pad}[fa{tag}{k}]")
+            alabels[a].append(f"[fa{tag}{k}]")
+    n = len(plan)
+    parts.append(f"{''.join(vlabels)}concat=n={n}:v=1:a=0,fps={fps:.3f}[vflex]")
+    out_audio = {}
+    for a, labs in alabels.items():
+        tag = a.replace(":", "")
+        parts.append(f"{''.join(labs)}concat=n={n}:v=0:a=1[aflex{tag}]")
+        out_audio[a] = f"aflex{tag}"
+    return ";".join(parts), "vflex", out_audio
+
+
+def detect_caption_box(path, samples=16):
+    """Find a solid dark caption box burned into the lower part of the video (as many clip channels use).
+
+    Samples frames, marks pixels that are dark in most of them, then finds the largest dark band in the lower 60%
+    of the frame. Returns (x, y, w, h) or None.
+    """
+    import numpy as np
+    w, h = video_size(path)
+    dur = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                         "-of", "csv=p=0", str(path)]).decode())
+    frames = []
+    for i in range(samples):
+        t = dur * (i + 0.5) / samples
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(path), "-frames:v", "1",
+                              "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
+        if len(raw) == w * h:
+            frames.append(np.frombuffer(raw, np.uint8).reshape(h, w))
+    if not frames:
+        return None
+    # A caption box is near-black whenever no letter covers that pixel. Letters move from caption to caption,
+    # so the 25th-percentile brightness of a box pixel is ~0, while a dark night scene stays well above it.
+    dark = np.percentile(np.stack(frames), 25, axis=0) < 14
+    rows = dark.mean(axis=1)
+    # Smooth over a few rows: lines of caption text make individual rows look less dark.
+    rows = np.convolve(rows, np.ones(9) / 9, mode="same")
+    top0 = int(h * 0.4)
+    best, start = (0, 0, 0), None
+    for y in range(top0, h + 1):
+        on = y < h and rows[y] > 0.4
+        if on and start is None:
+            start = y
+        if not on and start is not None:
+            if y - start > best[0]:
+                best = (y - start, start, y)
+            start = None
+    height, y0, y1 = best
+    if height < h * 0.08:
+        return None
+    cols = dark[y0:y1].mean(axis=0) > 0.5
+    xs = np.flatnonzero(cols)
+    if len(xs) < w * 0.3:
+        return None
+    pad = 2
+    return int(xs[0]) + pad, y0 + pad, int(xs[-1] - xs[0]) - 2 * pad, height - 2 * pad
+
+
+def cues_for(units, s, duration, tail, width=None, max_w=None):
+    """Caption cues (start, end, english, arabic) on the dub's timeline. With the video width known, each dubbed
+    line is split into pieces of at most two caption lines, shown while the voice speaks them: the voiced span is
+    shared out by text length, and the last piece stays a moment after the voice stops (not until the next line)."""
+    cues = []
+    for k, u in enumerate(units):
+        start = u["place"]
+        nxt = units[k + 1]["place"] if k + 1 < len(units) else duration + tail
+        voice_end = u.get("dub_end") or u["end"]
+        en = spoken(u["en"])                      # no [sad] / [sigh] tags on screen
+        if width:
+            from .deendub_style import split_lines
+            en_parts = split_lines(en, width, 2, s.caption_scale, max_w)
+            end = max(start + 0.5, min(nxt, voice_end + 0.4))
+            speak_end = max(start + 0.3, min(voice_end, end))
+        else:
+            n = max(1, -(-len(en) // max(20, s.subtitle_chunk_chars)))
+            en_parts = chunks(en, n)
+            end = nxt if k + 1 < len(units) else min(duration + tail, max(voice_end, u["end"]))
+            speak_end = end
+        ar_parts = chunks(u["ar"], len(en_parts))
+        weights = [max(1, len(c)) for c in en_parts]
+        t = start
+        for i, (en_c, ar_c, w) in enumerate(zip(en_parts, ar_parts, weights)):
+            t2 = end if i == len(en_parts) - 1 else t + (speak_end - start) * w / sum(weights)
+            cues.append((t, t2, en_c, ar_c.strip("،,.؛:")))
+            t = t2
+    return cues
+
+
+def default_box(s, width, height):
+    """The default subtitle area (Settings caption_frac, fractions of the frame) in this video's pixels."""
+    fx, fy, fw, fh = (s.caption_frac or [0.0033, 0.8593, 0.9918, 0.1389])[:4]
+    return (round(fx * width), round(fy * height), round(fw * width), round(fh * height))
+
+
+def caption_area(job, s, width, height):
+    """Where the subtitles go: the job's own box (detected, or set with the Output tab's sliders), else the default."""
+    if job.data.get("caption_box"):
+        return tuple(int(v) for v in job.data["caption_box"])
+    return default_box(s, width, height)
+
+
+def caption_cover(job, s, width, height):
+    """The black box painted over that area (captions already burned into the source), or None when off.
+    Per-job setting wins over the global default."""
+    return caption_area(job, s, width, height) if job.data.get("cover", s.cover_caption_box) else None
+
+
+def write_subs(job, s, cues, width, height, skip_en=False):
+    srt_en, srt_ar = [], []
+    for i, (t1, t2, en, ar) in enumerate(cues, 1):
+        srt_en += [str(i), f"{ts(t1)} --> {ts(t2)}", en, ""]
+        srt_ar += [str(i), f"{ts(t1)} --> {ts(t2)}", ar, ""]
+    en_srt, ar_srt = job.path("output", "subs_en.srt"), job.path("output", "subs_ar.srt")
+    en_srt.write_text("\n".join(srt_en), encoding="utf-8")
+    ar_srt.write_text("\n".join(srt_ar), encoding="utf-8")
+
+    # Burned-in style. With the caption-box cover on, both languages sit inside the box; otherwise
+    # English sits low and Arabic above it, each with a translucent background for legibility.
+    scale = height / 1024
+    en_fs, ar_fs = round(s.en_font_size * scale * s.caption_scale), round(s.ar_font_size * scale * s.caption_scale)
+    box = caption_area(job, s, width, height)
+    if box:
+        bx, by, bw, bh = box
+        ml, mr = bx + 14, width - bx - bw + 14
+        ar_style = (8, ml, mr, by + 24)
+        en_style = (2, ml, mr, height - by - bh + 24)
+        # on the black cover the text needs no background; on the bare video it gets a translucent one
+        border, back = (1, "&H00000000") if caption_cover(job, s, width, height) else (3, "&H70000000")
+    else:
+        margin = round(40 * scale)
+        en_style = (2, margin, margin, round(height * 0.12))
+        ar_style = (2, margin, margin, round(height * 0.12) + en_fs * 4)
+        border, back = 3, "&H70000000"
+    hdr = ["[Script Info]", "ScriptType: v4.00+", f"PlayResX: {width}", f"PlayResY: {height}", "WrapStyle: 0", "",
+           "[V4+ Styles]",
+           "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+           "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+           "MarginR, MarginV, Encoding",
+           f"Style: AR,Arial,{ar_fs},&H00B8F0FF,&H00B8F0FF,&H00000000,{back},1,0,0,0,100,100,0,0,{border},1,0,"
+           f"{ar_style[0]},{ar_style[1]},{ar_style[2]},{ar_style[3]},1",
+           f"Style: EN,Arial,{en_fs},&H00FFFFFF,&H00FFFFFF,&H00000000,{back},1,0,0,0,100,100,0,0,{border},1,0,"
+           f"{en_style[0]},{en_style[1]},{en_style[2]},{en_style[3]},1",
+           "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+    langs = s.subtitle_languages
+    for t1, t2, en, ar in cues:
+        if langs in ("both", "ar") and ar:
+            hdr.append(f"Dialogue: 0,{ts(t1, 1)},{ts(t2, 1)},AR,,0,0,0,,{ar}")
+        if langs in ("both", "en") and en and not skip_en:      # skip_en: drawn in deendub style instead
+            hdr.append(f"Dialogue: 0,{ts(t1, 1)},{ts(t2, 1)},EN,,0,0,0,,{en}")
+    ass = job.path("work", "subs.ass")
+    ass.write_text("\n".join(hdr), encoding="utf-8-sig")
+    return en_srt, ar_srt, ass
+
+
+def caption_track(job, pics, w, h):
+    """Burned caption images as ONE ffmpeg input instead of one input each: every caption is put on a full-frame
+    transparent canvas and listed with how long it shows (blank frames in between) in an ffconcat file. A 28-minute
+    video had 940 captions, and 940 "-i" arguments passed Windows' command-line limit (WinError 206); one chained
+    overlay per caption was slow too. Returns (still images such as the logo, the ffconcat path or None)."""
+    from PIL import Image
+    still = [x for x in pics if x[3] is None]
+    caps = sorted((x for x in pics if x[3] is not None), key=lambda x: x[3])
+    if not caps:
+        return still, None
+    d = job.path("work", "deendub_overlays")
+    blank = d / "blank.png"
+    Image.new("RGBA", (w, h), (0, 0, 0, 0)).save(blank)
+    lines, t = ["ffconcat version 1.0"], 0.0
+
+    def show(path, dur):
+        if dur > 0.0005:
+            lines.extend([f"file '{path.name}'", f"duration {dur:.3f}"])
+
+    for k, (p, x, y, t1, t2) in enumerate(caps):
+        t1 = max(t1, t)                                   # a caption never starts before the previous one ends
+        if t2 <= t1:
+            continue
+        full = d / f"full_{k:04d}.png"
+        canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        canvas.alpha_composite(Image.open(p).convert("RGBA"), (int(x), int(y)))
+        canvas.save(full)
+        show(blank, t1 - t)
+        show(full, t2 - t1)
+        t = t2
+    show(blank, 1.0)
+    lines.append(f"file '{blank.name}'")                  # the concat demuxer needs the last file listed twice
+    lst = d / "captions.ffconcat"
+    lst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return still, lst
+
+
+GAP_MIN_S = 0.8            # a stretch this long with no dubbed voice plays the original audio
+GAP_FADE_S = 0.25
+
+
+def gap_envelope(units, total):
+    """An ffmpeg expression in t: 1 where nobody is dubbed for GAP_MIN_S or more (before the first line, between
+    lines, after the last), 0 under the dubbed voice, with GAP_FADE_S ramps. The original audio plays at this
+    level and the separated background at 1 minus it: an athan, a nasheed or a sound effect between lines is heard
+    as it was (the separator files a muezzin under "voice", so the background alone left it silent: job 213424)."""
+    spans, t = [], 0.0
+    for u in sorted((u for u in units if u.get("place") is not None), key=lambda u: u["place"]):
+        a, b = t + 0.15, u["place"] - 0.05
+        if b - a >= GAP_MIN_S:
+            spans.append((a, b))
+        t = max(t, u.get("dub_end") or u["place"])
+    if total - (t + 0.15) >= GAP_MIN_S:
+        spans.append((t + 0.15, total + 1))
+    if not spans:
+        return None
+    f = GAP_FADE_S
+    return "+".join(f"clip((t-{a:.3f})/{f},0,1)*clip(({b:.3f}-t)/{f},0,1)" for a, b in spans)
+
+
+def render(job, s, units, duration, tail):
+    width, height = video_size(job.source)
+    burn = s.burn_subtitles and s.subtitle_languages != "none"
+    deen = s.subtitle_style == "deendub"
+    cb = job.data.get("caption_box")
+    deen_w = None
+    if s.subtitle_style == "deendub":
+        from .deendub_style import box_text_width
+        deen_w = box_text_width(width, cb, s.caption_scale)
+    cues = cues_for(units, s, duration, tail, width, deen_w)
+    en_srt, ar_srt, ass = write_subs(job, s, cues, width, height, skip_en=deen)
+    # deendub style: English captions and the logo as PNG overlays (the site's own look); Arabic stays on libass,
+    # which shapes Arabic letters. A caption box set on the Output tab places the captions: centred in it, wrapping
+    # at its width (Left / Width sliders) and at its height's middle (Top / Height sliders).
+    pics = []
+    if deen and (burn or s.deendub_logo):
+        from . import deendub_style
+        pics = deendub_style.overlays(job, cues, width, height, captions=burn and s.subtitle_languages in ("both", "en"),
+                                      logo=s.deendub_logo, center_y=(cb[1] + cb[3] / 2) if cb else None,
+                                      scale=s.caption_scale, center_x=(cb[0] + cb[2] / 2) if cb else None,
+                                      max_w=deen_w)
+    dub = job.path("work", "dub_track.wav")
+    bg_file = job.path("work", "background44.wav")
+    music = s.keep_background and bg_file.exists()
+    plan = job.data.get("flex_plan") if s.video_flex else None
+    keep_orig = s.original_audio_db > -60
+    env = gap_envelope(units, duration + tail) if s.fill_gaps else None
+    flex, src_a, bg_a, vin = "", "0:a", "2:a", "0:v"
+    if plan:      # retime video, original and background to the dub's timeline
+        ins = (["0:a"] if keep_orig or env else []) + (["2:a"] if music else [])
+        flex, vin, outs = flex_filters(plan, video_fps(job.source), "0:v", ins)
+        src_a, bg_a = outs.get("0:a", src_a), outs.get("2:a", bg_a)
+    # The dub, plus the separated background (music, room sound) at its own level, so it sounds recorded in the
+    # original setting. The original track (the Arabic voice) is mixed in only if asked for: at -60 dB it is left out.
+    parts = ["[1:a]aresample=48000[fg]"]
+    orig_in = src_a
+    if keep_orig and env:
+        parts.append(f"[{src_a}]asplit=2[origA][origB]")
+        src_a, orig_in = "origA", "origB"
+    if keep_orig:
+        parts.append(f"[{src_a}]aresample=48000,volume={s.original_audio_db}dB,apad[orig]")
+    if env:           # the original, full, where nobody is dubbed
+        parts.append(f"[{orig_in}]aresample=48000,volume='{env}':eval=frame,apad[gapfill]")
+    if music:
+        duck = f",volume='1-({env})':eval=frame" if env else ""
+        parts.append(f"[{bg_a}]aresample=48000,volume={s.background_db}dB{duck},apad[mu]")
+    labels = "[fg]" + ("[orig]" if keep_orig else "") + ("[gapfill]" if env else "") + ("[mu]" if music else "")
+    n = labels.count("[")
+    mix = ";".join(parts) + ";" + (f"{labels}amix=inputs={n}:duration=first:normalize=0,alimiter=limit=0.95[a]" if n > 1
+                                   else "[fg]alimiter=limit=0.95[a]")
+    vf = []
+    if tail:
+        vf.append(f"tpad=stop_mode=clone:stop_duration={tail:.2f}")
+    box = caption_cover(job, s, width, height)
+    if box:
+        vf.append(f"drawbox=x={box[0]}:y={box[1]}:w={box[2]}:h={box[3]}:color=black:t=fill")
+    if burn and not (deen and s.subtitle_languages == "en"):
+        vf.append("subtitles=work/subs.ass")       # relative path: avoids escaping Windows drive colons
+    first_pic = 2 + (1 if music else 0) + (0 if burn else 2)
+    pics, cap_list = caption_track(job, pics, width, height) if pics else ([], None)
+    layers = [(f"{first_pic + k}:v", f"{x}:{y}") for k, (p, x, y, t1, t2) in enumerate(pics)]
+    if cap_list:      # all captions: one input, full-frame, shown at their times by the list itself
+        layers.append((f"{first_pic + len(pics)}:v", "0:0:eof_action=pass"))
+    vchain = f";[{vin}]" + (",".join(vf) if vf else "null") + ("[v]" if not layers else "[v0]")
+    for k, (src, where) in enumerate(layers):
+        vchain += f";[v{k}][{src}]overlay={where}[{'v' if k == len(layers) - 1 else f'v{k + 1}'}]"
+    if flex:
+        mix = flex + ";" + mix
+    name = "dubbed_burned.mp4" if burn else "dubbed.mp4"
+    out = job.path("output", name)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(job.source), "-i", str(dub)]
+    if music:
+        cmd += ["-i", str(bg_file)]
+    if not burn:
+        cmd += ["-i", str(en_srt), "-i", str(ar_srt)]
+    # A long video has hundreds of caption images: with full paths and the filter graph inline the command passed
+    # Windows' 32,767-character limit (WinError 206). Images go by their path inside the job folder (ffmpeg runs
+    # there) and the graph is read from a file (ffmpeg 7+: -/filter_complex <file>).
+    for p, *_ in pics:
+        cmd += ["-i", pathlib.Path(p).relative_to(job.dir).as_posix()]
+    if cap_list:
+        cmd += ["-f", "concat", "-safe", "0", "-i", cap_list.relative_to(job.dir).as_posix()]
+    graph = job.path("work", "filter_graph.txt")
+    graph.write_text(mix + vchain, encoding="utf-8")
+    cmd += ["-/filter_complex", graph.relative_to(job.dir).as_posix(), "-map", "[v]", "-map", "[a]"]
+    if not burn:
+        first_sub = 3 if music else 2
+        cmd += ["-map", str(first_sub), "-map", str(first_sub + 1), "-c:s", "mov_text", "-metadata:s:s:0", "language=eng",
+                "-metadata:s:s:1", "language=ara"]
+    cmd += ["-c:v", "libx264", "-crf", str(s.video_crf), "-preset", "medium", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", str(out)]
+    subprocess.run(cmd, check=True, cwd=job.dir)
+    return [out, en_srt, ar_srt]

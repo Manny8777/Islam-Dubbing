@@ -1,0 +1,1125 @@
+"""Islamic Talk Dubbing studio: web app + JSON API.
+
+  python server.py            -> http://127.0.0.1:7860   (DUB_HOST=0.0.0.0 to reach it from other devices)
+
+Long GPU work (prepare, dub, re-render) runs one job at a time in a background queue; the page polls progress.
+Quick edits (text, speaker, split/merge) are immediate. LLM edits (re-translate, shorten) wait for the GPU queue.
+"""
+import collections
+import datetime
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+import threading
+import time
+import traceback
+import uuid
+from dataclasses import asdict
+
+import uvicorn
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from dubber import checks, engines, pipeline, render, runs, system
+from dubber.backends import ChatLLM, SpeechWorker
+from dubber.config import ROOT, VOICE_ENGINES, WORKSPACE, Settings
+from dubber.pipeline import Job
+
+STATIC = ROOT / "web"
+KOKORO_VOICES = [
+    ("bm_lewis", "Lewis · British male"), ("bm_fable", "Fable · British male"), ("bm_george", "George · British male"),
+    ("bm_daniel", "Daniel · British male"), ("bf_emma", "Emma · British female"), ("bf_isabella", "Isabella · British female"),
+    ("bf_alice", "Alice · British female"), ("bf_lily", "Lily · British female"), ("am_michael", "Michael · American male"),
+    ("am_adam", "Adam · American male"), ("am_eric", "Eric · American male"), ("af_heart", "Heart · American female"),
+    ("af_bella", "Bella · American female")]
+CRITICAL = ("NEGATION", "إياك", "negation but the Arabic", "second model has", "Whisper passes differ", "term «",
+            "Possible mishearing")
+
+app = FastAPI(title="Islamic Talk Dubbing")
+gpu = threading.Lock()          # one GPU-heavy thing at a time
+
+
+# ------------------------------------------------------------------ background tasks
+class Cancelled(Exception):
+    pass
+
+
+class Task:
+    def __init__(self, job_id, kind, stages):
+        self.id = uuid.uuid4().hex[:8]
+        self.job_id, self.kind = job_id, kind
+        self.state = "queued"
+        self.stages = [{"key": k, "label": label, "status": "pending", "frac": 0.0, "started": None, "ended": None}
+                       for k, label in stages]
+        self.log, self.error = [], None
+        self.created, self.started, self.ended = time.time(), None, None
+        self.cancel = False
+
+    def on_stage(self, key, frac=None):
+        if self.cancel:
+            raise Cancelled()
+        if not any(st["key"] == key for st in self.stages):
+            return
+        now = time.time()
+        hit = False
+        for st in self.stages:
+            if st["key"] == key:
+                hit = True
+                if st["status"] != "running":
+                    st.update(status="running", started=now)
+                st["frac"] = frac if frac is not None else st["frac"]
+            elif not hit and st["status"] in ("pending", "running"):
+                st.update(status="done", frac=1.0, ended=now, started=st["started"] or now)
+
+    def say(self, msg):
+        if self.cancel:
+            raise Cancelled()
+        self.log.append(f"{datetime.datetime.now():%H:%M:%S}  {msg}")
+
+    def view(self):
+        return {"id": self.id, "job": self.job_id, "kind": self.kind, "state": self.state, "stages": self.stages,
+                "log": self.log[-200:], "error": self.error, "created": self.created, "started": self.started,
+                "ended": self.ended, "now": time.time()}
+
+
+tasks: dict = {}                       # job_id -> latest Task
+queue: collections.deque = collections.deque()
+queue_cv = threading.Condition()
+
+
+def enqueue(job_id, kind, stages, fn):
+    t = Task(job_id, kind, stages)
+    tasks[job_id] = t
+    with queue_cv:
+        queue.append((t, fn))
+        queue_cv.notify()
+    return t
+
+
+def worker():
+    while True:
+        with queue_cv:
+            while not queue:
+                queue_cv.wait()
+            t, fn = queue.popleft()
+        if t.cancel:
+            continue
+        t.state, t.started = "running", time.time()
+        try:
+            with gpu:
+                fn(t)
+            for st in t.stages:
+                if st["status"] != "skipped":
+                    st.update(status="done", frac=1.0, ended=st["ended"] or time.time())
+            t.state = "done"
+        except Cancelled:
+            t.state, t.error = "cancelled", None
+            t.log.append(f"{datetime.datetime.now():%H:%M:%S}  Cancelled.")
+            for st in t.stages:
+                if st["status"] == "running":
+                    st["status"] = "cancelled"
+            try:
+                j = get_job(t.job_id)
+                j.data["stage"] = "review" if j.units and all(u.get("en") for u in j.units) else "cancelled"
+                j.save()
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as e:  # noqa: BLE001
+            t.state, t.error = "error", f"{type(e).__name__}: {e}"
+            t.log.append(f"{datetime.datetime.now():%H:%M:%S}  ERROR {t.error}")
+            t.log.append(traceback.format_exc(limit=3))
+            for st in t.stages:
+                if st["status"] == "running":
+                    st["status"] = "error"
+        t.ended = time.time()
+
+
+threading.Thread(target=worker, daemon=True).start()
+
+
+# ------------------------------------------------------------------ helpers
+def get_job(job_id) -> Job:
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+", job_id or ""):
+        raise HTTPException(400, "bad job id")
+    j = Job(WORKSPACE / job_id)
+    if not j.data:
+        raise HTTPException(404, "no such job")
+    return j
+
+
+def severity(warnings):
+    if any(any(c in w for c in CRITICAL) for w in warnings):
+        return "crit"
+    return "warn" if warnings else "ok"
+
+
+def thumb(job: Job):
+    t = job.dir / "thumb.jpg"
+    if not t.exists():
+        try:
+            at = min(2.0, (job.data.get("duration") or 4) / 3)
+            pipeline.ffmpeg("-ss", f"{at:.1f}", "-i", job.source, "-frames:v", "1", "-vf", "scale=240:-2", t)
+        except Exception:  # noqa: BLE001
+            return None
+    return f"/files/{job.dir.name}/thumb.jpg"
+
+
+def job_summary(job: Job):
+    units = job.units
+    sev = [severity(u.get("warnings", [])) for u in units]
+    t = tasks.get(job.dir.name)
+    return {"id": job.dir.name, "name": job.data.get("original_name"), "created": job.data.get("created"),
+            "stage": job.data.get("stage"), "duration": job.data.get("duration"), "lines": len(units),
+            "crit": sev.count("crit"), "warn": sev.count("warn"), "thumb": thumb(job),
+            "task": t.view() if t else None, "outputs": job.data.get("outputs", []),
+            "direction": pipeline.direction(job)}
+
+
+def job_full(job: Job):
+    d = job_summary(job)
+    s = Settings.load()
+    d.update({
+        "source": f"/files/{job.dir.name}/{job.data['source']}" if job.data.get("source") else None, "source_url": job.data.get("source_url"),
+        "translation_model": job.data.get("translation_model"), "second_model": job.data.get("second_model"),
+        "caption_box": job.data.get("caption_box"), "cover": job.data.get("cover", s.cover_caption_box),
+        "active_run": job.data.get("active_run"), "panel_config": job.data.get("panel_config"),
+        "steps": job.data.get("steps") or {}, "asr_model": job.data.get("asr_model"), "share": job.data.get("share"),
+        "runs": [dict(r, outputs=[{"url": f"/files/{job.dir.name}/{p}", "name": pathlib.PurePosixPath(p).name} for p in r.get("outputs", [])])
+                 for r in reversed(job.data.get("runs", []))],
+        "outputs": [{"path": p, "url": f"/files/{job.dir.name}/{p.replace(chr(92), '/')}", "name": pathlib.PureWindowsPath(p).name,
+                     "full_path": str((job.dir / p).resolve())}
+                    for p in job.data.get("outputs", [])],
+        "units": [{
+            "id": u["id"], "start": u["start"], "end": u["end"], "speaker": u["speaker"], "ar": u["ar"],
+            "ar_asr": u.get("ar_asr", ""), "en": u["en"], "en_alt": u.get("en_alt", ""),
+            "ar_in": u.get("ar_in") or u.get("ar_asr", ""), "proof_note": u.get("proof_note", ""),
+            "ar_translated": u.get("ar_translated"), "asr_diff": u.get("asr_diff") or [],
+            "en_before_shorten": u.get("en_before_shorten"), "warnings": u.get("warnings", []),
+            "ar_auto": u.get("ar_auto") if (u.get("ar_auto") or {}).get("changed") else None, "en_auto": u.get("en_auto"),
+            "severity": severity(u.get("warnings", [])),
+            "suggest": [x for x in u.get("ar_suggest", []) if x["heard"] in u["ar"]],
+            "splittable": len(u.get("segs") or []) > 1,
+            "tts": (f"/files/{job.dir.name}/{u['tts']['wav'].replace(chr(92), '/')}" if u.get("tts") else None),
+            "place": u.get("place"), "speedup": u.get("speedup"), "sim": (u.get("tts") or {}).get("sim"), "ar_alts": u.get("ar_alts") or [], "tone": u.get("tone"),
+            "say": u.get("say") if u.get("say") and u.get("say_for") == u["en"] and u.get("say") != u["en"] and pipeline.say_matches(u["en"], u["say"]) else None,
+        } for u in job.units],
+    })
+    return d
+
+
+def recheck(job: Job):
+    checks.check_all(job.units, checks.load_glossary())
+    job.save()
+
+
+def set_stage(job: Job, stage):
+    job.data["stage"] = stage
+    job.save()
+
+
+# ------------------------------------------------------------------ API: system
+@app.get("/api/health")
+def health():
+    from concurrent.futures import ThreadPoolExecutor
+    s = Settings.load()
+    out = {"speech": None, "llm": None}
+
+    def speech():
+        try:
+            out["speech"] = SpeechWorker(s.speech_url).health()
+        except Exception as e:  # noqa: BLE001
+            out["speech_error"] = type(e).__name__
+
+    def llm():
+        try:
+            out["llm"] = {"models": len(ChatLLM.for_settings(s).models())}
+        except Exception as e:  # noqa: BLE001
+            out["llm_error"] = type(e).__name__
+    with ThreadPoolExecutor(2) as ex:
+        list(ex.map(lambda f: f(), (speech, llm)))
+    out["busy"] = any(t.state in ("queued", "running") for t in tasks.values() if t.job_id != "_setup")
+    return out
+
+
+@app.get("/api/system")
+def system_check():
+    return system.check()
+
+
+@app.post("/api/setup/start-speech")
+def setup_start_speech():
+    r = engines.ensure_speech(wait=120)
+    if r in ("unavailable", "crashed"):
+        raise HTTPException(400, "The built-in speech engine isn't installed (run install.bat), or it failed to start: "
+                                 "see workspace/_logs/speech.log." if r == "crashed" else
+                                 "The built-in speech engine isn't installed yet. Run install.bat once.")
+    return {"status": r}
+
+
+@app.post("/api/setup/apply-recommended")
+def setup_apply_recommended():
+    rec = system.check()["recommended"]
+    s = Settings.load()
+    if rec.get("llm_model"):
+        s.llm_model = rec["llm_model"]
+    s.second_model = rec.get("second_model") or ""
+    s.save()
+    return get_settings()
+
+
+@app.post("/api/setup/ollama-pull")
+def setup_ollama_pull(body: dict = Body(...)):
+    name = str(body.get("name", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", name):
+        raise HTTPException(400, "bad model name")
+    if not system.ollama()["running"]:
+        raise HTTPException(400, "Ollama isn't running. Install it from ollama.com and start it, then try again.")
+
+    def run(t: Task):
+        t.on_stage("pull", 0.0)
+
+        def prog(frac, msg):
+            if frac is not None:
+                t.on_stage("pull", frac)
+            if msg and msg != getattr(prog, "m", None):
+                prog.m = msg
+                t.say(msg)
+        engines.ollama_pull(name, prog)
+        t.on_stage("use")
+        engines.use_ollama(name)
+        t.say(f"Translation now uses {name} through Ollama.")
+    return enqueue("_setup", "setup", [("pull", f"Download {name}"), ("use", "Switch translation to it")], run).view()
+
+
+@app.get("/api/settings")
+def get_settings():
+    s = Settings.load()
+    d = asdict(s)
+    d["glossary"] = checks.GLOSSARY_FILE.read_text(encoding="utf-8")
+    d["default_prompts"] = {"translation_prompt": pipeline.PROMPT, "proof_prompt": pipeline.PROOF_PROMPT}
+    return d
+
+
+@app.put("/api/settings")
+def put_settings(data: dict = Body(...)):
+    s = Settings.load()
+    if "glossary" in data:
+        try:
+            checks.load_glossary(data["glossary"])
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, f"Glossary is not valid JSON: {e}")
+        checks.GLOSSARY_FILE.write_text(data.pop("glossary"), encoding="utf-8")
+    data.pop("default_prompts", None)
+    for k, v in data.items():
+        if hasattr(s, k):
+            cur = getattr(s, k)
+            if k == "temperature":                  # blank = the model's own default
+                v = None if v in (None, "") else float(v)
+            elif k in ("translation_prompt", "proof_prompt") and str(v).strip() == (pipeline.PROMPT if k == "translation_prompt" else pipeline.PROOF_PROMPT).strip():
+                v = ""                              # unchanged from the built-in prompt: keep following it
+            elif isinstance(cur, bool):
+                v = bool(v)
+            elif isinstance(cur, int) and not isinstance(cur, bool):
+                v = int(float(v))
+            elif isinstance(cur, float):
+                v = float(v)
+            setattr(s, k, v)
+    s.save()
+    return get_settings()
+
+
+@app.get("/api/models")
+def models():
+    s = Settings.load()
+    try:
+        return {"models": ChatLLM.for_settings(s).models()}
+    except Exception as e:  # noqa: BLE001
+        return {"models": [], "error": str(e)}
+
+
+@app.get("/api/voices")
+def voices():
+    return {"kokoro": [{"id": v, "label": label} for v, label in KOKORO_VOICES]}
+
+
+@app.get("/api/presets")
+def presets():
+    names = models()["models"]
+
+    def pick(*pats):
+        for p in pats:
+            m = next((n for n in names if re.search(p, n, re.I)), None)
+            if m:
+                return m
+        return ""
+    big, mid = pick(r"swift.*27b(?!.*uncensored)", r"27b", r"32b"), pick(r"qwen.*9b", r"9b", r"8b", r"7b")
+    return {"presets": [
+        {"id": "best", "label": "Gemini · best quality", "desc": "Gemini groups sentences and translates in one go; "
+         "2nd Whisper pass and questioner detection on.",
+         "values": {"llm_model": "gemini-flash-latest", "asr_second_pass": True, "guess_speakers": True, "beam_size": 5}},
+        {"id": "local", "label": f"All local · {big or mid or 'local model'}", "desc": "Nothing leaves your PC; slower "
+         "and a little less polished than Gemini.",
+         "values": {"llm_model": big or mid, "asr_second_pass": True, "guess_speakers": True, "beam_size": 5,
+                    "free_vram_between_stages": True}},
+        {"id": "fast", "label": "Fast draft", "desc": "One Whisper pass, no questioner detection. For a quick look.",
+         "values": {"asr_second_pass": False, "guess_speakers": False, "beam_size": 3}},
+    ]}
+
+
+# ------------------------------------------------------------------ API: jobs
+@app.get("/api/jobs")
+def list_jobs():
+    out = []
+    for name in Job.list_all():
+        try:
+            out.append(job_summary(Job(WORKSPACE / name)))
+        except Exception:  # noqa: BLE001
+            continue
+    out.sort(key=lambda j: j.get("created") or "", reverse=True)    # newest first, whatever the file name
+    return {"jobs": out}
+
+
+@app.post("/api/jobs")
+async def create_job(file: UploadFile = File(...), direction: str = Form("ar-en")):
+    suffix = pathlib.Path(file.filename or "video.mp4").suffix.lower() or ".mp4"
+    tmp_dir = WORKSPACE / "_uploads"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", pathlib.Path(file.filename or "video").stem)[:40] or "video"
+    tmp = tmp_dir / f"{stem}{suffix}"
+    with open(tmp, "wb") as f:
+        while chunk := await file.read(1 << 20):
+            f.write(chunk)
+    job = Job.create(tmp)
+    job.data["original_name"] = file.filename
+    job.data["direction"] = direction if direction in pipeline.DIRECTIONS else "ar-en"
+    tmp.unlink(missing_ok=True)
+    box = initial_caption_box(job)
+    job.data["stage"] = "queued"
+    job.save()
+    start_new_job(job.dir.name)
+    return job_summary(job)
+
+
+def start_prepare(job_id, download_url=None):
+    s = Settings.load()
+
+    def run(t: Task):
+        if download_url:
+            t.on_stage("download", 0.0)
+            download(job_id, download_url, t)
+        job = get_job(job_id)
+        set_stage(job, "preparing")
+        if engines.ensure_speech() == "starting":
+            t.say("Starting the built-in speech engine…")
+        pipeline.prepare(job, Settings.load(), checks.load_glossary(), t.say, t.on_stage)
+        job = get_job(job_id)
+        set_stage(job, "review")
+    stages = ([("download", "Download video")] if download_url else []) + pipeline.prepare_stages(s)
+    return enqueue(job_id, "prepare", stages, run)
+
+
+# ------------------------------------------------------------------ download from a link (X, YouTube, TikTok…)
+def ytdlp_cmd():
+    exe = shutil.which("yt-dlp")
+    if exe:
+        return [exe]
+    try:
+        import yt_dlp  # noqa: F401
+        return [sys.executable, "-m", "yt_dlp"]
+    except ImportError:
+        raise RuntimeError("yt-dlp is not installed. Install it with:  pip install yt-dlp")
+
+
+def download(job_id, url, t: Task):
+    """yt-dlp into the job folder. A failed download is tried once more after a short wait: YouTube now and then
+    refuses one with HTTP 403 and lets the same video through a moment later."""
+    try:
+        return _download(job_id, url, t)
+    except RuntimeError as e:
+        t.say(f"{e} · trying once more in 20 s")
+        time.sleep(20)
+        return _download(job_id, url, t)
+
+
+def _download(job_id, url, t: Task):
+    job = get_job(job_id)
+    t.say(f"Downloading {url}")
+    # YouTube needs a JavaScript runtime; yt-dlp only looks for deno by default, so offer node when that's what exists.
+    js = ["--js-runtimes", "node"] if shutil.which("node") and not shutil.which("deno") else []
+    cmd = ytdlp_cmd() + js + [
+        "--no-playlist", "--newline", "--progress", "--no-simulate",
+        "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", "--merge-output-format", "mp4",
+        "-o", str(job.dir / "source.%(ext)s"),
+        "--print", "before_dl:TITLE %(title)s", "--print", "after_move:FILE %(filepath)s", url]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                         errors="replace")
+    title, path, tail = None, None, []
+    for line in p.stdout:
+        line = line.strip()
+        tail = (tail + [line])[-8:]
+        m = re.search(r"\[download\]\s+([\d.]+)%", line)
+        if m:
+            t.on_stage("download", float(m.group(1)) / 100)
+        elif line.startswith("TITLE "):
+            title = line[6:]
+            t.say(f"Title: {title}")
+        elif line.startswith("FILE "):
+            path = line[5:]
+    if p.wait() != 0 or not path or not pathlib.Path(path).exists():
+        raise RuntimeError("Download failed: " + " | ".join(tail[-3:]))
+    job = get_job(job_id)
+    job.data["source"] = pathlib.Path(path).name
+    job.data["original_name"] = (title or url)[:120]
+    job.data["source_url"] = url
+    box = initial_caption_box(job)
+    job.save()
+    t.say(f"Downloaded {pathlib.Path(path).name}" + (" · found a caption box to cover" if box else ""))
+    pipeline.fetch_captions(get_job(job_id), t.say)
+
+
+def video_key(url):
+    """The same video whatever the link looks like: youtube:<id> for watch / shorts / youtu.be links, else the link."""
+    m = re.search(r"(?:youtube\.com/(?:shorts/|watch\?(?:.*&)?v=|embed/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})", url or "")
+    return f"youtube:{m.group(1)}" if m else (url or "").strip().rstrip("/")
+
+
+def job_for_url(url):
+    """An existing job for this video, or None."""
+    key = video_key(url)
+    for f in WORKSPACE.glob("*/job.json"):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if d.get("source_url") and video_key(d["source_url"]) == key:
+            return f.parent.name
+    return None
+
+
+@app.post("/api/jobs/url")
+def create_job_from_url(body: dict = Body(...)):
+    """Add a video by link. A video already in the app is refused (409, with the existing job's id) unless
+    "force" is set. "start": true dubs it straight away with "config" (default: the panel's last settings)."""
+    url = str(body.get("url", "")).strip()
+    if not re.match(r"https?://\S+$", url):
+        raise HTTPException(400, "Paste a full link starting with http:// or https://")
+    existing = None if body.get("force") else job_for_url(url)
+    if existing:
+        raise HTTPException(409, {"message": "This video is already in the app.", "job": existing})
+    host = re.sub(r"^https?://(www\.|m\.|mobile\.)?", "", url).split("/")[0]
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = f"{re.sub(r'[^A-Za-z0-9_-]+', '_', host)[:30]}_{stamp}"
+    folder, n = WORKSPACE / base, 1
+    while folder.exists():                      # two links in the same second
+        n += 1
+        folder = WORKSPACE / f"{base}-{n}"
+    folder.mkdir(parents=True)
+    job = Job(folder)
+    job.data = {"source": None, "original_name": url, "source_url": url, "created": stamp, "stage": "queued", "units": [],
+                "direction": body.get("direction") if body.get("direction") in pipeline.DIRECTIONS else "ar-en"}
+    job.save()
+    if body.get("start"):
+        cfg = body.get("config") or (json.loads(LAST_PANEL.read_text(encoding="utf-8")) if LAST_PANEL.exists() else {})
+        start_run(job.dir.name, "full", cfg, download_url=url)
+    else:
+        start_new_job(job.dir.name, download_url=url)
+    return job_summary(job)
+
+
+@app.post("/api/jobs/{job_id}/prepare")
+def rerun_prepare(job_id: str):
+    job = get_job(job_id)
+    t = tasks.get(job_id)
+    if t and t.state in ("queued", "running"):
+        raise HTTPException(409, "This job is already running.")
+    url = job.data.get("source_url") if not job.data.get("source") else None   # link that never finished downloading
+    return start_prepare(job_id, download_url=url).view()
+
+
+@app.get("/api/jobs/{job_id}")
+def read_job(job_id: str):
+    return job_full(get_job(job_id))
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str):
+    job = get_job(job_id)
+    t = tasks.get(job_id)
+    if t and t.state in ("queued", "running"):
+        raise HTTPException(409, "This job is still running.")
+    shutil.rmtree(job.dir)
+    tasks.pop(job_id, None)
+    return {"deleted": job_id}
+
+
+def initial_caption_box(job):
+    """A new video starts from the last choices made on the Output tab: the cover on or off as last applied, and the
+    last subtitle position (Settings caption_frac). With the cover on, burned-in captions found in this video are
+    covered instead (the box goes over them)."""
+    s = Settings.load()
+    box = render.detect_caption_box(job.source) if s.cover_caption_box else None
+    job.data["caption_box"], job.data["cover"] = (list(box) if box else None), bool(s.cover_caption_box)
+    return box
+
+
+@app.patch("/api/jobs/{job_id}")
+def patch_job(job_id: str, data: dict = Body(...)):
+    job = get_job(job_id)
+    if "cover" in data:
+        job.data["cover"] = bool(data["cover"])
+    if "caption_box" in data:
+        job.data["caption_box"] = [int(v) for v in data["caption_box"]] if data["caption_box"] else None
+    if "name" in data:
+        job.data["original_name"] = str(data["name"])[:120]
+    job.save()
+    if data.get("remember"):            # Apply and re-render: these become the starting point for new videos
+        s = Settings.load()
+        if "cover" in data:
+            s.cover_caption_box = bool(data["cover"])
+        box = job.data.get("caption_box")
+        if box:
+            w, h = render.video_size(job.source)
+            s.caption_frac = [round(box[0] / w, 4), round(box[1] / h, 4), round(box[2] / w, 4), round(box[3] / h, 4)]
+        s.save()
+    return job_full(job)
+
+
+SHARE_PROMPT = """You write social media posts for short dubbed Islamic talks (Arabic scholars dubbed into English).
+From the English transcript, write:
+- "title": a short, engaging title for the video, at most 80 characters. Plain words, no clickbait, no emoji, no
+  hashtags, no quotation marks around it. Name the topic the scholar answers or teaches.
+- "description": 2 to 3 sentences that tell a viewer what the scholar explains in this clip and why it is worth
+  watching. Faithful to the transcript: add no claims, rulings, hadith or verses that are not in it. No hashtags,
+  no emoji.
+Keep Islamic terms the way the transcript writes them (Allah, the Prophet ﷺ, etc.).
+Reply with only a JSON object: {"title": "...", "description": "..."}"""
+
+
+@app.post("/api/jobs/{job_id}/share-text")
+def share_text(job_id: str):
+    """Title and description for a social post, written by Claude (Sonnet) from the dubbed English. Saved on the job
+    so it shows again next time; calling this again writes a new one."""
+    job = get_job(job_id)
+    s = Settings.load()
+    speech = " ".join(checks.spoken(u.get("en")) for u in job.units if (u.get("en") or "").strip())
+    if not speech:
+        raise HTTPException(400, "This video has no English lines yet.")
+    model = "claude-sonnet-5-5" if s.anthropic_api_key else (s.proof_model or s.llm_model)
+    prompt = SHARE_PROMPT
+    if pipeline.direction(job) == "en-ar":
+        prompt = (SHARE_PROMPT.replace("short dubbed Islamic talks (Arabic scholars dubbed into English)",
+                                       "short Islamic talks dubbed from English into Arabic")
+                  .replace("From the English transcript", "From the Arabic transcript")
+                  + "\nWrite the title and the description in Arabic.")
+    try:
+        text = ChatLLM.for_settings(s).chat(model, prompt, f"Transcript:\n{speech}", max_tokens=1000)
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+        out = json.loads(text[text.index("{"): text.rindex("}") + 1])
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(502, f"Couldn't write the title: {e}")
+    job.data["share"] = {"title": str(out.get("title", "")).strip().strip('"'),
+                         "description": str(out.get("description", "")).strip(), "model": model}
+    job.save()
+    return job.data["share"]
+
+
+@app.put("/api/jobs/{job_id}/direction")
+def set_direction(job_id: str, body: dict = Body(...)):
+    """Arabic -> English or English -> Arabic for this video; takes effect on the next run (from Transcribe)."""
+    job = get_job(job_id)
+    d = body.get("direction")
+    if d not in pipeline.DIRECTIONS:
+        raise HTTPException(400, "unknown direction")
+    job.data["direction"] = d
+    job.save()
+    return {"direction": d}
+
+
+@app.post("/api/jobs/{job_id}/reveal")
+def reveal(job_id: str, body: dict = Body(...)):
+    """Open the folder of one of the job's output files in Explorer, with the file selected."""
+    job = get_job(job_id)
+    rel = str(body.get("path", ""))
+    if rel not in job.data.get("outputs", []):
+        raise HTTPException(400, "unknown output file")
+    f = (job.dir / rel).resolve()
+    if os.name == "nt":
+        subprocess.Popen(["explorer", "/select,", str(f)])
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(f.parent)])
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/detect-box")
+def detect_box(job_id: str):
+    job = get_job(job_id)
+    box = render.detect_caption_box(job.source)
+    job.data["caption_box"], job.data["cover"] = (list(box) if box else None), bool(box)
+    job.save()
+    return {"caption_box": job.data["caption_box"], "cover": job.data["cover"]}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel(job_id: str):
+    t = tasks.get(job_id)
+    if not t or t.state not in ("queued", "running"):
+        raise HTTPException(400, "Nothing is running for this job.")
+    t.cancel = True
+    if t.state == "queued":
+        t.state, t.ended = "cancelled", time.time()
+    return t.view()
+
+
+@app.get("/api/jobs/{job_id}/task")
+def read_task(job_id: str):
+    t = tasks.get(job_id)
+    return t.view() if t else {"state": "idle"}
+
+
+# ------------------------------------------------------------------ API: line edits
+@app.put("/api/jobs/{job_id}/lines")
+def update_lines(job_id: str, lines: list = Body(...)):
+    job = get_job(job_id)
+    by_id = {u["id"]: u for u in job.units}
+    for row in lines:
+        u = by_id.get(int(row["id"]))
+        if not u:
+            continue
+        for k in ("speaker", "ar", "en"):
+            if k in row and row[k] is not None:
+                u[k] = str(row[k]).strip()
+        for k in ("start", "end"):
+            if k in row and row[k] is not None:
+                u[k] = round(float(row[k]), 2)
+    recheck(job)
+    return job_full(job)
+
+
+def _line_ids(job, ids):
+    known = {u["id"] for u in job.units}
+    ids = {int(i) for i in ids or []} & known
+    if not ids:
+        raise HTTPException(400, "no such line")
+    return ids
+
+
+@app.post("/api/jobs/{job_id}/lines/split")
+def split(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    try:
+        new = pipeline.split_line(job, int(body["id"]))
+    except (ValueError, StopIteration) as e:
+        raise HTTPException(400, str(e) or "no such line")
+    with gpu:
+        pipeline.translate(job, Settings.load(), checks.load_glossary(), lambda m: None, only_ids=new)
+    return job_full(get_job(job_id))
+
+
+@app.post("/api/jobs/{job_id}/lines/merge")
+def merge(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    try:
+        pipeline.merge_with_next(job, int(body["id"]))
+    except (ValueError, StopIteration) as e:
+        raise HTTPException(400, str(e) or "no such line")
+    recheck(job)
+    return job_full(job)
+
+
+@app.post("/api/jobs/{job_id}/lines/accept")
+def accept(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    changed = pipeline.apply_suggestions(job, _line_ids(job, body.get("ids")))
+    if changed:
+        with gpu:
+            pipeline.translate(job, Settings.load(), checks.load_glossary(), lambda m: None, only_ids=set(changed))
+    return job_full(get_job(job_id))
+
+
+@app.post("/api/jobs/{job_id}/lines/use-alt")
+def use_alt(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    for u in job.units:
+        if u["id"] in _line_ids(job, body.get("ids")) and u.get("en_alt"):
+            u["en_alt"], u["en"] = u["en"], u["en_alt"]
+    recheck(job)
+    return job_full(job)
+
+
+@app.post("/api/jobs/{job_id}/lines/retranslate")
+def retranslate(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    ids = _line_ids(job, body.get("ids")) if body.get("ids") else None
+    with gpu:
+        pipeline.translate(job, Settings.load(), checks.load_glossary(), lambda m: None, only_ids=ids)
+    return job_full(get_job(job_id))
+
+
+@app.post("/api/jobs/{job_id}/lines/retranscribe")
+def retranscribe_line(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    s = runs.settings_with(job.data.get("panel_config"))
+    s = pipeline.for_direction(job, s)
+    model = body.get("model") or s.whisper_model
+    with gpu:
+        engines.ensure_speech(s)
+        pipeline.retranscribe_line(job, s, int(body["id"]), model)
+    return job_full(get_job(job_id))
+
+
+@app.post("/api/jobs/{job_id}/lines/use-ar")
+def use_alternative_arabic(job_id: str, body: dict = Body(...)):
+    """Put one of the line's transcripts into the Arabic. The English is now out of date: Re-translate it."""
+    job = get_job(job_id)
+    u = next(x for x in job.units if x["id"] == int(body["id"]))
+    u["ar"] = u["ar_asr"] = u["ar_alts"][int(body["i"])]["text"]     # the transcript itself (step 1)
+    u.pop("ar_auto", None)
+    recheck(job)
+    return job_full(job)
+
+
+@app.post("/api/jobs/{job_id}/lines/shorten")
+def shorten(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    ids = _line_ids(job, body.get("ids")) if body.get("ids") else set(pipeline.too_long_ids(job))
+    if ids:
+        with gpu:
+            pipeline.shorten(job, Settings.load(), ids, glossary=checks.load_glossary())
+        recheck(job)
+    return job_full(get_job(job_id))
+
+
+@app.post("/api/jobs/{job_id}/lines/undo-auto")
+def undo_auto(job_id: str, body: dict = Body(...)):
+    """Put back what was there before the model's automatic decision (which = 'ar' or 'en')."""
+    job = get_job(job_id)
+    which = body.get("which", "en")
+    for u in job.units:
+        if u["id"] in _line_ids(job, body.get("ids")):
+            a = u.get(f"{which}_auto")
+            if a and a.get("from"):
+                u[which] = a["from"]
+                u.pop(f"{which}_auto", None)
+    recheck(job)
+    return job_full(job)
+
+
+@app.post("/api/jobs/{job_id}/lines/undo-shorten")
+def undo_shorten(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    for u in job.units:
+        if u["id"] in _line_ids(job, body.get("ids")) and u.get("en_before_shorten"):
+            u["en"] = u.pop("en_before_shorten")
+    recheck(job)
+    return job_full(job)
+
+
+@app.post("/api/jobs/{job_id}/lines/preview")
+def preview_voice(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    u = next((x for x in job.units if x["id"] == int(body["id"])), None)
+    if not u or not u["en"].strip():
+        raise HTTPException(400, "That line has no English yet.")
+    s = runs.settings_with(job.data.get("panel_config"))      # preview with what the Experiment panel shows
+    s = pipeline.for_direction(job, s)
+    v = s.voices.get(u["speaker"]) or next(iter(s.voices.values()))
+    with gpu:
+        engines.ensure_speech(s)
+        data = pipeline.Voicer(job, s).line(u, v=v)
+    name = f"preview_{u['id']}_{int(time.time())}.wav"
+    for old in job.dir.glob("work/preview_*.wav"):
+        old.unlink(missing_ok=True)
+    job.path("work", name).write_bytes(data)
+    return {"url": f"/files/{job_id}/work/{name}"}
+
+
+@app.post("/api/jobs/{job_id}/lines/{uid}/revoice")
+def revoice(job_id: str, uid: int):
+    """Voice one line again (new seeds, checked against the speaker's voice) with the settings of the dub the job
+    has now. The video needs a re-render to include it."""
+    job = get_job(job_id)
+    t = tasks.get(job_id)
+    if t and t.state in ("queued", "running"):
+        raise HTTPException(409, "This job is running; wait for it to finish first.")
+    u = next((x for x in job.units if x["id"] == uid), None)
+    if not u or not (u.get("en") or "").strip():
+        raise HTTPException(400, "That line has no English to voice.")
+    active = next((r for r in job.data.get("runs", []) if r["id"] == job.data.get("active_run")), None)
+    s = runs.settings_with(job.data.get("panel_config") or (active or {}).get("config"))
+    s = pipeline.for_direction(job, s)
+    with gpu:
+        engines.ensure_speech(s)
+        tts = pipeline.revoice_line(job, s, uid)
+    return {"tts": f"/files/{job_id}/{tts['wav']}", "sim": tts.get("sim")}
+
+
+@app.post("/api/voices/preview")
+def preview_stock_voice(body: dict = Body(...)):
+    s = Settings.load()
+    text = body.get("text") or "In the name of Allah, the Most Merciful. This is how this voice sounds."
+    with gpu:
+        data = SpeechWorker(s.speech_url).tts(text, engine="kokoro", voice=body.get("voice"),
+                                              speed=float(body.get("speed", 1.0)))
+    d = WORKSPACE / "_voice_previews"
+    d.mkdir(parents=True, exist_ok=True)
+    name = f"{re.sub(r'[^a-z_]', '', body.get('voice', 'v'))}_{int(time.time())}.wav"
+    (d / name).write_bytes(data)
+    return {"url": f"/files/_voice_previews/{name}"}
+
+
+# ------------------------------------------------------------------ API: dub / render
+# ------------------------------------------------------------------ API: runs (regenerate with other settings, keep all)
+STEPS = pipeline.STEPS                       # transcribe, proofread, translate, voice (= dub)
+
+
+def start_run(job_id, kind, overrides=None, download_url=None, through=None):
+    """kind: one step (transcribe / proofread / translate / voice), "full" (all four) or "render".
+    through: the last step to run (default: the step itself, or every step for "full")."""
+    if kind not in STEPS + ["full", "render"]:
+        raise HTTPException(400, "unknown run kind")
+    job = get_job(job_id)
+    t = tasks.get(job_id)
+    if t and t.state in ("queued", "running"):
+        raise HTTPException(409, "This job is already running; wait for it or cancel it first.")
+    if kind in ("proofread", "translate", "voice", "render") and not job.units:
+        raise HTTPException(400, "Transcribe this video first (step 1).")
+    first = "transcribe" if kind == "full" else kind
+    last = through or ("voice" if kind == "full" else kind)
+    steps = [] if kind == "render" else STEPS[STEPS.index(first): STEPS.index(last) + 1]
+    if "voice" in steps and "translate" not in steps and not any((u.get("en") or "").strip() for u in job.units):
+        raise HTTPException(400, "This video has no English yet: run step 3, Translate, first.")
+    if kind == "render" and not any(u.get("tts") for u in job.units):
+        raise HTTPException(400, "Nothing voiced yet: run step 4, Dub, first.")
+    s = pipeline.for_direction(job, runs.settings_with(overrides))
+    runs.ensure_base(job, Settings.load())
+    r = runs.new_run(job, kind if len(steps) <= 1 else "full" if steps == STEPS else f"{first}+", runs.config_of(s))
+    if len(steps) > 1 and steps != STEPS:
+        r["kind_label"] = " → ".join(runs.KINDS[x] for x in steps)
+        job.save()
+    rid = r["id"]
+    pause = steps and steps[-1] != "voice"
+
+    def run(t: Task):
+        j = get_job(job_id)
+        rr = runs.get_run(j, rid)
+        rr["status"] = "running"
+        j.save()
+        t.say(f"Run #{rid}: {rr['kind_label']} · {rr['label']}")
+        try:
+            if download_url:
+                t.on_stage("download", 0.0)
+                download(job_id, download_url, t)
+                j = get_job(job_id)
+            if set(steps) & {"transcribe", "voice"} or "translate" in steps:
+                engines.ensure_speech(s)
+            for step in steps:
+                j = get_job(job_id)
+                if step == "transcribe":
+                    set_stage(j, "preparing")
+                    pipeline.transcribe(j, s, t.say, t.on_stage)
+                elif step == "proofread":
+                    set_stage(j, "preparing")
+                    pipeline.proofread(j, s, t.say, t.on_stage)
+                elif step == "translate":
+                    set_stage(j, "preparing")
+                    pipeline.translate_step(j, s, t.say, t.on_stage)
+                else:
+                    set_stage(j, "dubbing")
+                    pipeline.dub(j, s, t.say, t.on_stage)
+            j = get_job(job_id)
+            if kind == "render":
+                t.on_stage("mix")
+                pipeline.ensure_background(j, s, t.say)
+                units, duration, tail = pipeline.build_track(j, s)
+                t.on_stage("render")
+                outs = render.render(j, s, units, duration, tail)
+                j.data["outputs"] = [p.relative_to(j.dir).as_posix() for p in outs]
+                j.data["stage"] = "done"
+                j.save()
+            elif pause:
+                set_stage(j, "review")
+                t.say(f"Done: check step {STEPS.index(steps[-1]) + 1}, then run the next step.")
+            j = get_job(job_id)
+            rr = runs.get_run(j, rid)
+            rr["status"], rr["finished"] = "done", runs._now()
+            runs.snapshot(j, rr)
+            if pause:
+                rr["outputs"] = []      # text only so far; the video still on disk belongs to an earlier run
+                j.save()
+            t.say(f"Run #{rid} saved. Earlier runs are kept in the history.")
+        except BaseException:
+            j = get_job(job_id)
+            rr = runs.get_run(j, rid)
+            rr["status"] = "cancelled" if t.cancel else "error"
+            j.save()
+            raise
+
+    keep = {k for st in steps if st != "voice" for k in pipeline.STEP_STAGES[st]}
+    stages = [x for x in pipeline.prepare_stages(s) if x[0] in keep]
+    if "voice" in steps:
+        stages += pipeline.DUB_STAGES
+    if kind == "render":
+        stages = pipeline.DUB_STAGES[1:]
+    if download_url:
+        stages = [("download", "Download video")] + stages
+    return enqueue(job_id, kind, stages, run).view()
+
+
+def start_new_job(job_id, download_url=None):
+    """New upload or link. By default nothing heavy starts: the job waits ('ready') so the user can set the
+    Experiment panel and press Start. Links are downloaded straight away (no GPU) so the video can be previewed.
+    With 'Start new videos automatically' on, it goes straight to a finished dub with the panel's last settings."""
+    if Settings.load().auto_dub:
+        last = json.loads(LAST_PANEL.read_text(encoding="utf-8")) if LAST_PANEL.exists() else {}
+        return start_run(job_id, "full", last, download_url=download_url)
+    if download_url:
+        def run(t: Task):
+            t.on_stage("download", 0.0)
+            download(job_id, download_url, t)
+            set_stage(get_job(job_id), "ready")
+            t.say("Downloaded. Check the settings on the right, then press Start all.")
+        return enqueue(job_id, "download", [("download", "Download video")], run).view()
+    set_stage(get_job(job_id), "ready")
+    return {"state": "idle"}
+
+
+@app.post("/api/jobs/{job_id}/runs")
+def create_run(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    url = job.data.get("source_url") if not job.data.get("source") else None     # link not downloaded yet
+    return start_run(job_id, body.get("kind", "voice"), body.get("config") or {}, download_url=url,
+                     through=body.get("through"))
+
+
+LAST_PANEL = WORKSPACE / "_last_panel.json"
+
+
+@app.put("/api/jobs/{job_id}/panel")
+def save_panel(job_id: str, body: dict = Body(...)):
+    """Remember the Experiment panel's choices for this job, and as the starting point for the next job."""
+    job = get_job(job_id)
+    cfg = {k: v for k, v in (body.get("config") or {}).items() if k in runs.RUN_FIELDS}
+    job.data["panel_config"] = cfg
+    job.save()
+    LAST_PANEL.parent.mkdir(parents=True, exist_ok=True)
+    LAST_PANEL.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    return {"saved": True}
+
+
+@app.post("/api/jobs/{job_id}/runs/{rid}/activate")
+def activate_run(job_id: str, rid: int):
+    job = get_job(job_id)
+    t = tasks.get(job_id)
+    if t and t.state in ("queued", "running"):
+        raise HTTPException(409, "Wait for the current run to finish first.")
+    try:
+        runs.activate(job, rid)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    return job_full(job)
+
+
+@app.patch("/api/jobs/{job_id}/runs/{rid}")
+def edit_run(job_id: str, rid: int, body: dict = Body(...)):
+    job = get_job(job_id)
+    r = runs.get_run(job, rid)
+    for k in ("note", "star"):
+        if k in body:
+            r[k] = body[k]
+    job.save()
+    return job_full(job)
+
+
+@app.delete("/api/jobs/{job_id}/runs/{rid}")
+def delete_run(job_id: str, rid: int):
+    job = get_job(job_id)
+    runs.delete(job, rid)
+    return job_full(job)
+
+
+@app.get("/api/run-options")
+def run_options():
+    s = Settings.load()
+    try:
+        llms = ChatLLM.for_settings(s).models()
+    except Exception:  # noqa: BLE001
+        llms = []
+    try:
+        h = SpeechWorker(s.speech_url).health()
+    except Exception:  # noqa: BLE001
+        h = {}
+    names = ["large-v3", "large-v3-turbo", "large-v2", "medium", "small"] if h.get("asr_switchable") else \
+        [h.get("asr_model") or s.whisper_model]
+    whisper = [{"id": n, "label": f"Whisper {n}"} for n in names]
+    extra = {
+        "cohere": {"id": "cohere:CohereLabs/cohere-transcribe-arabic-07-2026", "label": "Cohere Transcribe Arabic 2B · Apache-2.0"},
+        "nemo": {"id": "nemo:NAMAA-Space/EgypTalk-ASR-v2", "label": "EgypTalk-ASR-v2 (NeMo, Egyptian) · CC-BY-4.0"},
+        "seamless": {"id": "seamless:facebook/seamless-m4t-v2-large", "label": "SeamlessM4T v2 Large · non-commercial, test only"},
+        "audar": {"id": "audar:audarai/Audar-ASR-V1-Turbo", "label": "Audar-ASR-V1-Turbo 2.3B · #1 Arabic leaderboard"},
+        "voxtral": {"id": "voxtral:mistralai/Voxtral-Mini-4B-Realtime-Arabic", "label": "Voxtral Mini 4B Realtime Arabic (Mistral) · dialects"},
+    }
+    whisper += [extra[k] for k in ("cohere", "audar", "voxtral", "nemo", "seamless") if k in (h.get("asr_addons") or [])]
+    return {"whisper": whisper, "whisper_switchable": bool(h.get("asr_switchable")), "llm": llms,
+            "voices": [{"id": v, "label": label} for v, label in KOKORO_VOICES], "tts_engines": [e for e in VOICE_ENGINES if engines.sidecar_installed(e, s)] or list(VOICE_ENGINES),
+            "defaults": runs.config_of(s),
+            "last_panel": json.loads(LAST_PANEL.read_text(encoding="utf-8")) if LAST_PANEL.exists() else None}
+
+
+# The older one-click buttons now simply create runs with the current settings.
+@app.post("/api/jobs/{job_id}/dub")
+def start_dub(job_id: str):
+    return start_run(job_id, "voice")
+
+
+@app.post("/api/jobs/{job_id}/rerender")
+def start_rerender(job_id: str):
+    return start_run(job_id, "render")
+
+
+
+
+# ------------------------------------------------------------------ files + page
+@app.get("/files/{job_id}/{path:path}")
+def files(job_id: str, path: str):
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+", job_id):
+        raise HTTPException(400, "bad id")
+    base = (WORKSPACE / job_id).resolve()
+    f = (base / path).resolve()
+    if base not in f.parents or not f.is_file():
+        raise HTTPException(404, "not found")
+    return FileResponse(f)
+
+
+@app.get("/")
+def index():
+    # Version the asset URLs by file time so browsers always pick up a new app.js / app.css.
+    v = int(max((STATIC / f).stat().st_mtime for f in ("app.js", "app.css")))
+    html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{v}}", str(v))
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.exception_handler(Exception)
+async def errors(request, exc):
+    return JSONResponse({"detail": f"{type(exc).__name__}: {exc}"}, status_code=500)
+
+
+if __name__ == "__main__":
+    host = os.environ.get("DUB_HOST", "127.0.0.1")
+    port = int(os.environ.get("DUB_PORT", "7860"))
+    if not os.environ.get("DUB_NO_BROWSER"):
+        threading.Timer(1.5, lambda: __import__("webbrowser").open(f"http://127.0.0.1:{port}")).start()
+    threading.Thread(target=engines.ensure_speech, daemon=True).start()   # warm up the built-in engine if used
+    print(f"Islamic Talk Dubbing is running at http://127.0.0.1:{port}  (Ctrl+C to stop)", flush=True)
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="warning")
+    finally:
+        engines.stop_speech()

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Islamic Talk Dubbing</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2310b981'/><text x='16' y='22' font-size='16' text-anchor='middle' fill='white' font-family='Arial'>ع</text></svg>">
+  <link rel="stylesheet" href="/static/app.css?v={{v}}">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand"><div class="logo">ع</div>Islamic Talk Dubbing <small>Arabic → English · local</small></div>
+    <div class="pills" id="pills"></div>
+    <button class="btn ghost" id="themeBtn" title="Light / dark">◐</button>
+    <button class="btn" id="setupBtn" title="Check that everything is installed"><i class="dot"></i>Setup</button>
+    <button class="btn" id="settingsBtn">⚙ Settings</button>
+  </header>
+
+  <aside class="side">
+    <div class="drop" id="sideDrop"><b>＋ New dub</b><span class="muted">Drop videos or click to choose</span></div>
+    <select class="dirpick" id="sideDir" title="Which way new videos are dubbed">
+      <option value="ar-en">Arabic → English</option><option value="en-ar">English → Arabic</option></select>
+    <form class="urlform" id="sideUrl"><input placeholder="…or paste a YouTube / X / TikTok link" autocomplete="off"><button class="btn sm primary">Add</button></form>
+    <div class="search"><input id="search" placeholder="Search history…"></div>
+    <div class="jobs" id="jobs"></div>
+  </aside>
+
+  <main id="main"></main>
+</div>
+
+<input type="file" id="fileInput" accept="video/*,.mkv,.mov,.mp4,.webm" class="hidden" multiple>
+<div class="toasts" id="toasts"></div>
+<div id="drawerRoot"></div>
+<audio id="lineAudio" class="hidden"></audio>
+<script src="/static/app.js?v={{v}}"></script>
+</body>
+</html>

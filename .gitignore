@@ -1,0 +1,22 @@
+# environments and caches
+.venv/
+**/.venv/
+__pycache__/
+services/speech/cache/
+*.pyc
+
+# the jobs (a link to F:\islam-dubbing\workspace) and media
+workspace
+samples/
+*.mp4
+*.wav
+*.mp3
+*.m4a
+*.webm
+
+# secrets and local state
+settings.json
+.env
+*.env
+app.log
+*.log

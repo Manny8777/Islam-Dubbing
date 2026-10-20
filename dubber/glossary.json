@@ -1,0 +1,19 @@
+{
+ "about": "Fixed renderings for Islamic terms. 'ar' is matched in the Arabic line; the English line must then contain one of 'en' (checked, and told to the translator). Add your own terms here or in the app.",
+ "terms": [
+  {"ar": "الكمالية المطلقة", "en": ["absolute perfection"], "note": "total, complete perfection"},
+  {"ar": "مطلق الكمالية", "en": ["a measure of perfection", "some perfection"], "note": "SOME perfection; the opposite of الكمالية المطلقة. Never 'absolute perfection'."},
+  {"ar": "والله", "en": ["by Allah", "I swear"], "note": "an oath, never 'Allah' as the subject of the sentence"},
+  {"ar": "عز وجل", "en": ["Mighty and Majestic", "Exalted", "Almighty"], "note": ""},
+  {"ar": "صلى الله عليه وسلم", "en": ["peace be upon him", "ﷺ"], "note": ""},
+  {"ar": "رضي الله عنه", "en": ["may Allah be pleased with him"], "note": ""},
+  {"ar": "الجنة", "en": ["Paradise", "Jannah"], "note": ""},
+  {"ar": "النار", "en": ["Hellfire", "the Fire", "Hell"], "note": ""},
+  {"ar": "سورة", "en": ["Surah"], "note": ""},
+  {"ar": "الدنيا", "en": ["this world", "worldly", "the world", "dunya"], "note": ""},
+  {"ar": "الآخرة", "en": ["the Hereafter", "akhirah"], "note": ""},
+  {"ar": "التوحيد", "en": ["Tawhid", "monotheism", "the Oneness of Allah"], "note": ""},
+  {"ar": "الصلاة", "en": ["prayer", "salah"], "note": ""},
+  {"ar": "الزكاة", "en": ["zakah", "zakat", "obligatory charity"], "note": ""}
+ ]
+}
