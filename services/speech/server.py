@@ -299,8 +299,10 @@ async def lang(request: Request):
                 from faster_whisper import WhisperModel
                 models["lang"] = WhisperModel(LANG_MODEL, device="cpu", compute_type="int8", download_root=WHISPER_CACHE)
             # language=xx: transcribe as that language (checking a French take says its words), else guess
+            # (a Simplified-Chinese prompt: Whisper otherwise writes Mandarin in Traditional characters at random)
             segs, info = models["lang"].transcribe(path, beam_size=1, without_timestamps=True,
-                                                   language=(args.get("language") or None))
+                                                   language=(args.get("language") or None),
+                                                   initial_prompt="以下是普通话的句子。" if args.get("language") == "zh" else None)
             text = " ".join(s.text for s in segs).strip()        # what is actually said, in its own script
     finally:
         os.remove(path)

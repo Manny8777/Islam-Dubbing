@@ -14,6 +14,9 @@ NEGATIONS = {
     "es": re.compile(r"\b(?:no|nunca|jamás|ni|ningún|ninguno|ninguna|nadie|nada|sin|evita|eviten)\b", re.I),
     "pt": re.compile(r"\b(?:não|nunca|jamais|nem|nenhum|nenhuma|ninguém|nada|sem|evite|evitem)\b", re.I),
     "ur": re.compile(r"(?:^|\s)(?:نہیں|نہ|مت|ہرگز)(?=\s|$|[،,.؟?!۔])"),
+    "de": re.compile(r"\b(?:nicht|nie|niemals|kein|keine|keinen|keinem|keiner|keines|nichts|niemand|weder|ohne|hüte|hütet)\b", re.I),
+    # 不 / 没 except where they make "but", "not only", "regardless", "constantly"
+    "zh": re.compile(r"(?:不(?!过|仅|但|论|管|断|久|少|同|如)|没有|没|别|勿|莫|切勿|绝不|未)"),
 }
 WARNINGS = {
     "en": r"beware of|never|do not|don't|avoid|careful not|must not|gardez-vous|jamais|ne pas|évitez|prenez garde",
@@ -21,9 +24,12 @@ WARNINGS = {
     "es": r"cuidado|evita|no\b|nunca|jamás",
     "pt": r"cuidado|evit|não|nunca|jamais",
     "ur": r"خبردار|بچ|احتیاط|نہیں|نہ|مت|ہرگز",
+    "de": r"hüte|hütet|vermeide|niemals|nicht|nie|vorsicht",
+    "zh": r"切勿|千万不要|不要|别|小心|谨防|绝不",
     "ar": r"إياك|إياكم|لا|احذر|تجنب",
 }
 CHARS_PER_SECOND = 17   # comfortable English speech rate for TTS, before speed-up
+RATE = {"zh": 6.5}      # characters per second where a character is a syllable (Chinese)
 TAG_RE = re.compile(r"\[[^\]]{1,24}\]\s*")     # delivery tags from the translator: [sad], [sigh], [laugh] …
 
 
@@ -82,7 +88,7 @@ def check_line(u, glossary, low_conf_threshold=0.5, source_language=None, target
         if t["ar"] in ar and not any(e.lower() in en.lower() for e in t["en"]):
             warn.append(f"term «{t['ar']}» should be: {' / '.join(t['en'])}")
     dur = max(0.5, u["end"] - u["start"])
-    if len(en) / dur > CHARS_PER_SECOND * 1.3:
+    if len(en) / dur > RATE.get(target, CHARS_PER_SECOND) * 1.3:
         warn.append(f"{target_name} long for {dur:.1f}s ({len(en)} chars), will be sped up or run late")
     for sug in u.get("ar_suggest") or []:
         if sug["heard"] in ar:

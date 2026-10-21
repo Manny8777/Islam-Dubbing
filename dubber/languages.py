@@ -17,9 +17,13 @@ LANGUAGES = {
            "voice_engines": ["higgs"], "default_engine": "higgs"},
     "pt": {"name": "Portuguese", "native_name": "Português", "rtl": False, "iso3": "por", "locale": "pt-BR",
            "voice_engines": ["higgs", "chatterbox"], "default_engine": "higgs"},
+    "de": {"name": "German", "native_name": "Deutsch", "rtl": False, "iso3": "deu", "locale": "de",
+           "voice_engines": ["higgs", "chatterbox"], "default_engine": "higgs"},
+    "zh": {"name": "Chinese", "native_name": "中文", "rtl": False, "iso3": "zho", "locale": "zh-CN",
+           "voice_engines": ["higgs", "chatterbox"], "default_engine": "higgs"},
 }
 
-DIRECTIONS = {f"ar-{code}": ("Arabic", LANGUAGES[code]["name"]) for code in ("en", "fr", "es", "ur", "pt")}
+DIRECTIONS = {f"ar-{code}": ("Arabic", LANGUAGES[code]["name"]) for code in ("en", "fr", "es", "ur", "pt", "de", "zh")}
 DIRECTIONS["en-ar"] = ("English", "Arabic")
 
 

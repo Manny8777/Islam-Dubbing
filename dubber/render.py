@@ -189,6 +189,8 @@ def subtitle_font(code):
         if pathlib.Path("C:/Windows/Fonts/MehrNastaliq.ttf").is_file():
             return "Mehr Nastaliq Web"
         return "Noto Nastaliq Urdu"
+    if code == "zh":
+        return "Microsoft YaHei"
     return "Arial"
 
 

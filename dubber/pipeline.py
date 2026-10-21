@@ -845,6 +845,12 @@ def target_translation_prompt(target, keep_dhikr=False, style_notes=""):
               "terms in their normal Urdu forms, including اللہ، ذکر، حدیث، سنت، دعا، قرآن. The optional say field "
               "must contain the same Urdu words and script; do not replace them with Latin phonetics."
               if target == "ur" else
+              "Write Simplified Chinese (Mandarin, mainland usage), never Pinyin or Traditional characters. Use the "
+              "established terms of Chinese Muslims: 真主 (Allah), 先知 / 使者, 愿主福安之 after the Prophet's name, "
+              "愿主喜悦他 for a Companion, 古兰经, 圣训, 圣行 (Sunnah), 杜阿 (dua), 记主 (dhikr), 礼拜 (salah). Names take "
+              "their usual Chinese Muslim forms (穆罕默德, 欧麦尔, 阿伊莎, 布哈里, 穆斯林). Use Chinese punctuation. The "
+              "optional say field must contain the same Chinese words."
+              if target == "zh" else
               "Use normal target-language spelling and accents. Preserve Allah and Islamic practice terms such as "
               "dhikr, salah, hadith, Sunnah and dua when that is what the speaker says; do not flatten dhikr into "
               "ordinary remembering. Ordinary remembering stays the ordinary verb in the target language. Use "
@@ -1212,7 +1218,7 @@ def translate(job: Job, s: Settings, glossary=None, log=print, only_ids=None, on
     to_arabic = direction(job) == "en-ar"
     if direction(job) == "ar-fr":
         system = FR_PROMPT + "\n\n" + TASK_LINES_FR + (DHIKR_TASK_FR if s.keep_dhikr else "")
-    elif target_language(direction(job)) in ("es", "ur", "pt"):
+    elif target_language(direction(job)) not in ("en", "ar"):        # Spanish, Urdu, Portuguese, German, Chinese …
         system = target_translation_prompt(target_language(direction(job)), s.keep_dhikr, s.style_notes)
     else:
         system = EN_AR_PROMPT if to_arabic else system_prompt(s, TASK_LINES + (DHIKR_TASK if s.keep_dhikr else ""))
@@ -1952,7 +1958,7 @@ def _chunks(text):
     letters = lambda t: len(re.sub(r"[\W\d_ً-ْٰ]", "", t))
     if letters(text) <= CHUNK_LETTERS * 1.3:
         return [text]
-    sents = [x for x in re.split(r"(?<=[.!?؟،,;:۔])\s+", text.strip()) if x.strip()]
+    sents = [x for x in re.split(r"(?<=[.!?؟،,;:۔])\s+|(?<=[。！？；，])", text.strip()) if x.strip()]   # 。 has no space after
     out = []
     for x in sents:
         if out and letters(out[-1]) + letters(x) <= CHUNK_LETTERS:
@@ -2055,7 +2061,10 @@ def words_said(expected, heard, language=""):
     return sum(w[:4] in got for w in exp) / len(exp)
 
 
-URDU_LETTERS_MIN = 0.6      # Urdu: how closely the letters heard follow the line's letters (0-1)
+URDU_LETTERS_MIN = 0.6      # Urdu, Chinese: how closely the letters heard follow the line's letters (0-1)
+LETTER_CHECKED = ("ur", "zh")
+# Chinese: 3 Higgs takes 0.50-0.87, the same lines' Arabic heard as Chinese 0.00-0.11 (the checker garbles names)
+LETTERS_MIN = {"ur": URDU_LETTERS_MIN, "zh": 0.35}
 _UR_FORMS = str.maketrans({"ی": "ي", "ى": "ي", "ے": "ي", "ہ": "ه", "ۀ": "ه", "ة": "ه", "ھ": "ه", "ک": "ك", "گ": "ك",
                            "أ": "ا", "إ": "ا", "آ": "ا", "ٰ": "", "ؤ": "و", "ئ": "ي"})
 
@@ -2268,7 +2277,7 @@ class Voicer:
                 break
             self.log(f"  line {u['id']}: take {k + 1} doesn't sound like the speaker (match {sim:.2f}), voicing it again")
         if best is None:
-            if least is None and check_lang and v.get("lang") in ("es", "ur", "pt"):
+            if least is None and check_lang and v.get("lang") not in (None, "en", "ar", "fr"):
                 raise RuntimeError(f"Line {u['id']}: the voice did not produce a verified {LANGUAGES[v['lang']]['name']} "
                                    f"take after {tries} attempts. Retry this line.")
             self.log(f"  line {u['id']}: no clean take after {tries} tries; check this line")
@@ -2290,8 +2299,8 @@ class Voicer:
                 return True
             finally:
                 tmp.unlink(missing_ok=True)
-            if lang == "ur":
-                matched, need, what = letters_said(expected, heard), URDU_LETTERS_MIN, "letter match"
+            if lang in LETTER_CHECKED:       # no spaces (Chinese) or words run together (Urdu): letters, in order
+                matched, need, what = letters_said(expected, heard), LETTERS_MIN[lang], "letter match"
             else:
                 matched, need, what = words_said(expected, heard, language=lang), FOREIGN_WORDS_MIN, "word match"
             if matched < need:
@@ -2430,7 +2439,7 @@ MAX_JOIN_S = 30.0          # lines joined so a sentence is voiced in one take st
 
 
 def _ends_sentence(text):
-    return bool(re.search(r"[.?!…؟۔][\"'”’)\]]*\s*$", (text or "").strip()))
+    return bool(re.search(r"[.?!…؟۔。？！][\"'”’)\]」』）》]*\s*$", (text or "").strip()))   # 。？！: Chinese
 
 
 def join_split_sentences(job: Job, log=print):

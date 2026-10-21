@@ -30,8 +30,18 @@ def _vis(text):
     return get_display(arabic_reshaper.reshape(text))
 
 
-def _font(size):
-    for f in FONTS:
+CJK_FONTS = ["C:/Windows/Fonts/msyhbd.ttc", "/System/Library/Fonts/PingFang.ttc",
+             "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]       # bold, like the Latin caption font
+_CJK = __import__("re").compile(r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]")
+CJK_NO_START = "，。！？；：、）」』”’》"          # punctuation that never begins a Chinese line
+
+
+def is_cjk(text):
+    return bool(_CJK.search(str(text or "")))
+
+
+def _font(size, text=""):
+    for f in (CJK_FONTS if is_cjk(text) else []) + FONTS:
         if pathlib.Path(f).exists():
             return ImageFont.truetype(f, size)
     return ImageFont.load_default(size)
@@ -66,6 +76,14 @@ def logo_layout(w, h):
 
 def wrap(font, text, max_w):
     """Greedy word wrap by measured width; a word wider than a line is split by letters (wrapCaptionLines)."""
+    if is_cjk(text):                  # Chinese has no spaces: wrap by character, keeping punctuation on its line
+        lines, line = [], ""
+        for ch in str(text).replace(" ", ""):
+            if line and ch not in CJK_NO_START and font.getlength(line + ch) > max_w:
+                lines.append(line)
+                line = ""
+            line += ch
+        return lines + [line] if line else lines
     lines, line = [], ""
     for word in str(text).split():
         cand = f"{line} {word}" if line else word
@@ -98,12 +116,14 @@ def split_lines(text, w, max_lines=2, scale=1.0, max_w=None):
     """Split a dubbed line into caption pieces of at most max_lines lines at the caption font size, so the screen
     follows the voice instead of showing the whole sentence. A piece ends early at the end of a sentence, and a
     full piece breaks after the last comma / full stop in it when there is one past its first third."""
-    font, max_w = _font(round(w * 0.058 * scale)), max_w or w * 0.84
-    fits = lambda ws: len(wrap(font, " ".join(ws), max_w)) <= max_lines
+    font, max_w = _font(round(w * 0.058 * scale), text), max_w or w * 0.84
+    cjk = is_cjk(text)
+    sep = "" if cjk else " "                     # Chinese: characters, joined without spaces
+    fits = lambda ws: len(wrap(font, sep.join(ws), max_w)) <= max_lines
     pieces, cur = [], []
-    for word in str(text).split():
+    for word in (list(str(text).replace(" ", "")) if cjk else str(text).split()):
         if cur and not fits(cur + [word]):
-            cut = max((i for i, x in enumerate(cur[:-1]) if x[-1:] in ",;:.?!—" and i >= len(cur) / 3), default=None)
+            cut = max((i for i, x in enumerate(cur[:-1]) if x[-1:] in ",;:.?!—，；：。？！" and i >= len(cur) / 3), default=None)
             if cut is not None:
                 pieces.append(cur[:cut + 1])
                 cur = cur[cut + 1:]
@@ -111,7 +131,7 @@ def split_lines(text, w, max_lines=2, scale=1.0, max_w=None):
                 pieces.append(cur)
                 cur = []
         cur.append(word)
-        if word[-1:] in ".?!" and len(" ".join(cur)) >= 16:      # a finished sentence gets its own caption
+        if word[-1:] in ".?!。？！" and len(sep.join(cur)) >= (8 if cjk else 16):   # a finished sentence: its own caption
             pieces.append(cur)
             cur = []
     if cur:
@@ -119,7 +139,7 @@ def split_lines(text, w, max_lines=2, scale=1.0, max_w=None):
             pieces[-1] += cur
         else:
             pieces.append(cur)
-    return [" ".join(p) for p in pieces] or [str(text)]
+    return [sep.join(p) for p in pieces] or [str(text)]
 
 
 def caption_image(text, w, h, logo_top=None, center_y=None, scale=1.0, center_x=None, max_w=None):
@@ -127,7 +147,7 @@ def caption_image(text, w, h, logo_top=None, center_y=None, scale=1.0, center_x=
     if not str(text).strip():
         return None
     fs = round(w * 0.058 * scale)                 # scale: Settings.caption_scale (1.0 = as on the site)
-    font = _font(fs)
+    font = _font(fs, text)
     max_w = max_w or w * 0.84
     lines = wrap(font, text, max_w)
     lh, pad_x, pad_y = fs * 1.28, fs * 0.5, fs * 0.28
@@ -176,12 +196,14 @@ def shaped_masks(job, texts, w, fs, font, max_w):
            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
            "MarginR, MarginV, Encoding",
-           # a thin white outline makes the strokes bold-like, as the other languages are bold
-           f"Style: T,{font},{fs},&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H00000000,0,0,0,0,100,100,0,0,1,"
-           f"{max(1, round(fs / 40))},0,5,{margin},{margin},0,1",
+           # plain strokes: a bold-like outline made Nastaliq harder to read
+           f"Style: T,{font},{fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,"
+           f"{margin},{margin},0,1",
            "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     for k, t in enumerate(texts):
-        ass.append(f"Dialogue: 0,{_ts(k)},{_ts(k + 0.5)},T,,0,0,0,,{esc(t)}")
+        # right-to-left marks: libass lays a line out left-to-right by default, which put a closing comma or full
+        # stop at the start of the Urdu line ("،سب سے…")
+        ass.append(f"Dialogue: 0,{_ts(k)},{_ts(k + 0.5)},T,,0,0,0,,\u200f{esc(t)}\u200f")
     (d / "shaped.ass").write_text("\n".join(ass), encoding="utf-8-sig")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=black:s={w}x{hgt}:r=1:d={len(texts)}",
                     "-vf", "ass=shaped.ass", "-frames:v", str(len(texts)), "-start_number", "0", "m_%04d.png"],
