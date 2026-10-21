@@ -1494,7 +1494,7 @@ function renderOutput() {
           <button class="btn sm" id="o_rewrite">Write again</button></div>
         ${vid ? `<section class="publish-deendub" id="o_publishbox" aria-label="Publish to DeenDub">
           <div class="publish-languages" id="o_publishlanguages"></div>
-          <p class="hint">Choose the finished languages to publish. Other languages use their own saved titles and descriptions.</p>
+          <p class="hint">Choose the finished languages to publish. Publishing again updates the same library video. Other languages use their own saved titles and descriptions.</p>
           <div class="publish-deendub-actions"><button class="btn primary" id="o_publish" type="button">
             Publish to DeenDub</button><a id="o_publishlink" class="btn" target="_blank" rel="noopener" hidden>View on DeenDub ↗</a></div>
           <progress id="o_publishprogress" max="1" value="0" aria-label="Publishing progress" hidden></progress>

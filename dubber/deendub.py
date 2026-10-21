@@ -551,8 +551,12 @@ class Publisher:
                 job_id, job_dir, job_data, state)
             time_map = validated_time_map(context.get("flex_plan"), original_duration, duration)
             previous = state.pop("_previous", {})
+            # A validation failure may wrap the last real upload checkpoint.
+            # Keep that checkpoint available across another click or restart.
+            while not previous.get("sha256") and isinstance(previous.get("_previous"), dict):
+                previous = previous["_previous"]
             if previous.get("sha256") == sha:
-                for key in ("upload", "parts"):
+                for key in ("upload", "parts", "replacement_id", "replacement_thumb_key"):
                     if previous.get(key):
                         state[key] = previous[key]
             if previous.get("source_sha256") == original_sha:
@@ -572,33 +576,68 @@ class Publisher:
             remote = self.remote_factory(token)
             subtitle = subtitles_for(job_dir, job_data.get("outputs", []), target_lang, self.workspace,
                                      context.get("subtitle_naming"))
-            payload = {"sha256": sha, "external_id": f"local:{state.get('external_job_id', job_id)}:{sha[:20]}",
+            external_id = f"local:{state.get('external_job_id', job_id)}:{source_lang}-{target_lang}"
+            payload = {"sha256": sha, "external_id": external_id,
                        "title": state["title"], "description": state["description"], "duration_s": duration,
                        "source_lang": source_lang, "target_lang": target_lang,
-                       "original_sha256": file_sha256(original_raw)}
+                       "original_sha256": file_sha256(original_raw), "source_duration_s": original_duration,
+                       "time_map": time_map}
             if job_data.get("source_url"):
                 payload["source_url"] = job_data["source_url"]
             if subtitle:
                 payload["subtitles_vtt"] = subtitle
+            details_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                                     ensure_ascii=False).encode("utf-8")).hexdigest()
+            if state.get("replacement_id") and previous.get("replacement_details_sha256") != details_hash:
+                # A replacement stages metadata as well as media. An intentional
+                # edit is a new revision, even when its MP4 bytes are unchanged.
+                for key in ("replacement_id", "replacement_thumb_key", "upload", "parts"):
+                    state.pop(key, None)
+            if state.get("replacement_id"):
+                payload["replacement_id"] = state["replacement_id"]
+            self._save(job_id, state, replacement_details_sha256=details_hash)
             initialized = remote.call("POST", "/api/admin/imports", payload)
             dub = initialized["dub"]
             dub_id = dub["id"]
             prefix = "/api/dubs/" + dub_id
-            self._save(job_id, state, dub_id=dub_id, url=initialized["published_url"])
-            self._source(remote, dub_id, original, time_map, job_id, state)
-            if dub.get("status") != "done":
+            replacement = initialized.get("replacement")
+            replacement_id = replacement.get("id") if isinstance(replacement, dict) else None
+            if replacement is not None and not re.fullmatch(r"[a-f0-9]{64}", replacement_id or ""):
+                raise PublishError("DeenDub returned an invalid replacement identifier. Retry publishing.", 502)
+            if state.get("replacement_id") != replacement_id:
+                state.pop("replacement_thumb_key", None)
+            self._save(job_id, state, dub_id=dub_id, url=initialized["published_url"],
+                       external_id=external_id, replacement_id=replacement_id)
+            if replacement_id:
+                # The previous public video remains playable throughout this upload.
+                # Its new timing map is committed with the finished replacement.
+                if not dub.get("source_ready"):
+                    self._source(remote, dub_id, original, None, job_id, state)
+                replacement_prefix = f"/api/admin/imports/{dub_id}/replacements/{replacement_id}"
+                upload_token = self._video(remote, replacement_prefix, initialized, snapshot, job_id, state)
+                thumb_key = state.get("replacement_thumb_key")
+                if not thumb_key:
+                    image = self._thumbnail(snapshot, duration, job_id, state)
+                    try:
+                        result = remote.call("PUT", replacement_prefix + "/thumbnail", data=image.read_bytes(),
+                                             headers={"Content-Type": "image/jpeg"})
+                        thumb_key = result.get("key")
+                        if not isinstance(thumb_key, str) or not thumb_key:
+                            raise PublishError("The replacement thumbnail is not ready. Retry publishing.", 502)
+                        self._save(job_id, state, replacement_thumb_key=thumb_key)
+                    finally:
+                        image.unlink(missing_ok=True)
+                self._save(job_id, state, state="publishing", progress=.98,
+                           message="Updating the existing library video")
+                remote.call("POST", replacement_prefix + "/publish",
+                            {"upload_token": upload_token, "thumb_key": thumb_key})
+            else:
+                self._source(remote, dub_id, original, time_map, job_id, state)
+            if not replacement_id and dub.get("status") != "done":
                 if not dub.get("video_url"):
                     self._video(remote, prefix, initialized, snapshot, job_id, state)
                 if not dub.get("thumb_url"):
-                    self._save(job_id, state, state="uploading", progress=.94, message="Adding the video thumbnail")
-                    image = self._directory(job_id) / "thumbnail.jpg"
-                    try:
-                        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(min(2, duration / 3)),
-                                        "-i", str(snapshot), "-frames:v", "1", "-vf",
-                                        "scale=480:-2", "-q:v", "3", str(image)], check=True,
-                                       capture_output=True, timeout=45)
-                    except (OSError, subprocess.SubprocessError):
-                        raise PublishError("The thumbnail could not be generated. Click Retry to finish publishing.")
+                    image = self._thumbnail(snapshot, duration, job_id, state)
                     target = remote.call("POST", prefix + "/upload", {"kind": "thumb", "render_generation": None})
                     remote.upload_thumbnail(target, image.read_bytes())
                     remote.call("POST", prefix + "/complete", {"kind": "thumb", "render_generation": None})
@@ -606,12 +645,13 @@ class Publisher:
                 self._save(job_id, state, state="publishing", progress=.98, message="Adding to the public library")
                 remote.call("POST", f"/api/admin/dubs/{dub_id}/publish",
                             {"title": state["title"], "description": state["description"]})
-            else:
+            elif not replacement_id:
                 if dub.get("title") != state["title"] or (dub.get("description") or "") != state["description"]:
                     remote.call("POST", f"/api/admin/dubs/{dub_id}/details",
                                 {"title": state["title"], "description": state["description"]})
             self._save(job_id, state, state="published", progress=1, message="Published to DeenDub", error=None,
-                       upload=None, parts=None, source_upload=None, source_parts=None)
+                       upload=None, parts=None, source_upload=None, source_parts=None,
+                       replacement_id=None, replacement_thumb_key=None)
             snapshot.unlink(missing_ok=True)
             original.unlink(missing_ok=True)
             original_raw.unlink(missing_ok=True)
@@ -629,6 +669,19 @@ class Publisher:
         finally:
             if remote:
                 remote.close()
+
+    def _thumbnail(self, snapshot, duration, job_id, state):
+        self._save(job_id, state, state="uploading", progress=.94, message="Adding the video thumbnail")
+        image = self._directory(job_id) / "thumbnail.jpg"
+        try:
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(min(2, duration / 3)),
+                            "-i", str(snapshot), "-frames:v", "1", "-vf",
+                            "scale=480:-2", "-q:v", "3", str(image)], check=True,
+                           capture_output=True, timeout=45)
+        except (OSError, subprocess.SubprocessError):
+            image.unlink(missing_ok=True)
+            raise PublishError("The thumbnail could not be generated. Click Retry to finish publishing.")
+        return image
 
     def _source(self, remote, dub_id, snapshot, time_map, job_id, state):
         prefix = f"/api/admin/imports/{dub_id}/source"
@@ -716,3 +769,4 @@ class Publisher:
                                                            "parts": sorted(parts, key=lambda p: p["partNumber"])})
         remote.call("POST", prefix + "/complete", {"kind": "video", "renderer_revision": revision,
                                                   "render_generation": generation, "upload_token": upload["token"]})
+        return upload["token"]

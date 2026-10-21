@@ -115,6 +115,55 @@ class FakeRemote:
         pass
 
 
+class ReplacementRemote(FakeRemote):
+    """Keep the currently published rendition live until a staged commit."""
+    def __init__(self):
+        super().__init__()
+        self.live_sha = None
+        self.incoming = None
+        self.pending = None
+        self.fail_commit = False
+        self.lose_commit_response = False
+        self.thumbnail_uploads = 0
+
+    def call(self, method, path, body=None, data=None, headers=None):
+        if path == "/api/admin/imports":
+            result = super().call(method, path, body, data, headers)
+            self.incoming = body
+            if self.published and body["sha256"] != self.live_sha:
+                if not self.pending or self.pending["sha256"] != body["sha256"]:
+                    self.pending = {**body, "id": body["sha256"]}
+                    self.finished = False
+                else:
+                    self.pending.update(body)
+                result.update(replacement={"id": self.pending["id"]},
+                              renderer_revision="local-republish-v1", render_generation=self.pending["id"])
+            return result
+        if "/replacements/" in path and path.endswith("/thumbnail"):
+            self.calls.append((method, path, body))
+            assert method == "PUT" and data == b"jpeg"
+            assert headers == {"Content-Type": "image/jpeg"}
+            self.thumbnail_uploads += 1
+            return {"key": "replacement/" + self.pending["id"] + ".jpg"}
+        if "/replacements/" in path and path.endswith("/publish"):
+            self.calls.append((method, path, body))
+            if self.fail_commit:
+                raise deendub.PublishError("temporary commit failure", 503)
+            assert body["upload_token"] == "private-resume-token"
+            assert body["thumb_key"] == "replacement/" + self.pending["id"] + ".jpg"
+            self.live_sha = self.pending["sha256"]
+            self.title, self.description = self.pending["title"], self.pending["description"]
+            self.pending = None
+            if self.lose_commit_response:
+                self.lose_commit_response = False
+                raise deendub.PublishError("lost response", 503)
+            return {"dub": {"id": "dub-1", "status": "done"}}
+        result = super().call(method, path, body, data, headers)
+        if path == "/api/admin/dubs/dub-1/publish":
+            self.live_sha = self.incoming["sha256"]
+        return result
+
+
 class PublisherTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -176,6 +225,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(payloads[1]["title"], "Titre français")
         self.assertIn("Une traduction", payloads[1]["subtitles_vtt"])
         self.assertNotEqual(payloads[0]["sha256"], payloads[1]["sha256"])
+        self.assertEqual([p["external_id"] for p in payloads], ["local:test-job:ar-en", "local:test-job:ar-fr"])
         self.assertEqual(payloads[0]["original_sha256"], deendub.file_sha256(self.source))
         self.assertEqual(payloads[0]["original_sha256"], payloads[1]["original_sha256"])
         self.assertEqual(json.dumps(self.job_data, ensure_ascii=False), before)
@@ -289,6 +339,133 @@ class PublisherTests(unittest.TestCase):
         after = self.remote.calls[0][2]["sha256"]
         self.assertNotEqual(before, after)
         self.assertNotIn("/api/dubs/dub-1/upload/status", [p for _, p, _ in self.remote.calls])
+
+    def use_replacements(self):
+        self.remote = ReplacementRemote()
+        self.publisher.remote_factory = self.remote
+
+    def test_rerender_replaces_same_public_id_with_stable_project_language_identity(self):
+        self.use_replacements()
+        first = self.run_publish()
+        first_payload = self.remote.calls[0][2]
+        source_uploads = dict(self.remote.source_uploads)
+        self.output.write_bytes(b"new rendered video")
+        self.remote.calls.clear()
+        second = self.run_publish()
+        self.assertEqual(second["state"], "published")
+        self.assertEqual((second["dub_id"], second["url"]), (first["dub_id"], first["url"]))
+        payload = self.remote.calls[0][2]
+        self.assertEqual(payload["external_id"], first_payload["external_id"])
+        self.assertEqual(payload["external_id"], "local:test-job:ar-en")
+        self.assertNotEqual(payload["sha256"], first_payload["sha256"])
+        self.assertEqual(payload["original_sha256"], first_payload["original_sha256"])
+        self.assertEqual(payload["source_duration_s"], 10)
+        self.assertEqual(self.remote.source_uploads, source_uploads)
+        self.assertEqual(self.remote.live_sha, deendub.file_sha256(self.output))
+        paths = [p for _, p, _ in self.remote.calls]
+        self.assertTrue(any("/replacements/" in p and p.endswith("/publish") for p in paths))
+        self.assertNotIn("/api/admin/dubs/dub-1/publish", paths)
+        self.assertNotIn("/api/admin/dubs/dub-1/details", paths)
+        self.assertNotIn("/api/admin/imports/dub-1/source", paths)
+        state = self.publisher._read("test-job")
+        self.assertIsNone(state["replacement_id"])
+        self.assertIsNone(state["replacement_thumb_key"])
+
+    def test_failed_replacement_retains_live_video_and_resumes_same_revision_after_restart(self):
+        self.use_replacements()
+        self.run_publish()
+        original_sha = self.remote.live_sha
+        self.output.write_bytes(b"b" * (1024 * 1024 + 5))
+        self.remote.fail_part = 2
+        self.assertEqual(self.run_publish()["state"], "error")
+        self.assertEqual(self.remote.live_sha, original_sha)
+        pending_id = self.publisher._read("test-job")["replacement_id"]
+        self.remote.calls.clear()
+        self.remote.fail_part = None
+        self.publisher = deendub.Publisher(self.root, self.workspace, self.remote)
+        self.assertEqual(self.run_publish()["state"], "published")
+        self.assertEqual(self.remote.calls[0][2]["replacement_id"], pending_id)
+        self.assertEqual(self.remote.uploads, {1: 2, 2: 2})
+        self.assertEqual(self.remote.live_sha, deendub.file_sha256(self.output))
+        self.assertNotIn("private-", json.dumps(self.publisher.status("test-job")))
+
+    def test_new_output_does_not_reuse_pending_replacement_id_or_thumbnail(self):
+        self.use_replacements()
+        self.run_publish()
+        self.output.write_bytes(b"first replacement")
+        self.remote.fail_commit = True
+        self.assertEqual(self.run_publish()["state"], "error")
+        previous = self.publisher._read("test-job")["replacement_id"]
+        self.output.write_bytes(b"different replacement")
+        self.remote.calls.clear()
+        self.remote.fail_commit = False
+        self.assertEqual(self.run_publish()["state"], "published")
+        self.assertNotIn("replacement_id", self.remote.calls[0][2])
+        self.assertFalse(any(previous in p for _, p, _ in self.remote.calls))
+        self.assertEqual(self.remote.thumbnail_uploads, 2)
+
+    def test_commit_retry_reuses_staged_thumbnail_and_survives_validation_failure(self):
+        self.use_replacements()
+        self.run_publish()
+        old_sha = self.remote.live_sha
+        self.output.write_bytes(b"new output")
+        self.remote.fail_commit = True
+        self.assertEqual(self.run_publish()["state"], "error")
+        self.assertEqual(self.remote.live_sha, old_sha)
+        replacement_id = self.publisher._read("test-job")["replacement_id"]
+        with patch.object(self.publisher, "_original_snapshot", side_effect=deendub.PublishError("source unavailable")):
+            self.assertEqual(self.run_publish()["state"], "error")
+        self.remote.calls.clear()
+        self.remote.fail_commit = False
+        self.publisher = deendub.Publisher(self.root, self.workspace, self.remote)
+        self.assertEqual(self.run_publish()["state"], "published")
+        self.assertEqual(self.remote.calls[0][2]["replacement_id"], replacement_id)
+        self.assertEqual(self.remote.thumbnail_uploads, 1)
+        self.assertEqual(self.remote.live_sha, deendub.file_sha256(self.output))
+
+    def test_editing_replacement_metadata_starts_a_new_revision_without_stale_checkpoints(self):
+        self.use_replacements()
+        self.run_publish()
+        self.output.write_bytes(b"new output")
+        self.remote.fail_commit = True
+        self.assertEqual(self.run_publish()["state"], "error")
+        self.assertTrue(self.publisher._read("test-job")["replacement_id"])
+        self.body.update(title="Corrected title", description="Corrected description")
+        self.remote.calls.clear()
+        self.remote.fail_commit = False
+        self.assertEqual(self.run_publish()["state"], "published")
+        payload = self.remote.calls[0][2]
+        self.assertNotIn("replacement_id", payload)
+        self.assertFalse(any(p.endswith("/upload/status") for _, p, _ in self.remote.calls))
+        self.assertEqual(self.remote.thumbnail_uploads, 2)
+        self.assertEqual(self.remote.title, "Corrected title")
+        self.assertEqual(self.remote.description, "Corrected description")
+
+    def test_successful_commit_with_lost_response_reuses_finished_publication_on_retry(self):
+        self.use_replacements()
+        self.run_publish()
+        self.output.write_bytes(b"new output")
+        self.remote.lose_commit_response = True
+        self.assertEqual(self.run_publish()["state"], "error")
+        self.assertEqual(self.remote.live_sha, deendub.file_sha256(self.output))
+        self.remote.calls.clear()
+        self.assertEqual(self.run_publish()["state"], "published")
+        self.assertFalse(any("/replacements/" in p for _, p, _ in self.remote.calls))
+        self.assertIsNone(self.publisher._read("test-job")["replacement_id"])
+
+    def test_missing_original_is_backfilled_without_publishing_new_timing_early(self):
+        self.use_replacements()
+        self.run_publish()
+        self.remote.source_done = False
+        self.output.write_bytes(b"new output")
+        self.job_data["flex_plan"] = [{"a": 0, "b": 10, "f": 1, "hold": 0}]
+        self.remote.calls.clear()
+        self.remote.fail_commit = True
+        self.assertEqual(self.run_publish()["state"], "error")
+        payload = self.remote.calls[0][2]
+        self.assertEqual(payload["time_map"], self.job_data["flex_plan"])
+        self.assertNotIn("time_map", self.remote.source_details)
+        self.assertTrue(self.remote.source_done)
 
     def test_duplicate_saves_edited_title_and_description_without_reupload(self):
         self.run_publish()
