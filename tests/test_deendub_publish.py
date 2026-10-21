@@ -155,6 +155,75 @@ class PublisherTests(unittest.TestCase):
         self.assertFalse(self.publisher.active("test-job"))
         return self.publisher.status("test-job")
 
+    def add_french(self):
+        folder = self.job / "output" / "fr"
+        folder.mkdir()
+        (folder / "dubbed_burned.mp4").write_bytes(b"french mp4")
+        (folder / "subs_fr.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nUne traduction fidèle.\n", encoding="utf-8")
+        self.job_data["tracks"] = {"ar-fr": {
+            "outputs": ["output/fr/dubbed_burned.mp4", "output/fr/subs_fr.srt"],
+            "share": {"title": "Titre français", "description": "Description française"}, "stage": "done"}}
+
+    def test_batch_publishes_distinct_tracks_with_shared_raw_identity_without_switching_job(self):
+        self.add_french()
+        before = json.dumps(self.job_data, ensure_ascii=False)
+        self.body["languages"] = ["ar-en", "ar-fr"]
+        status = self.run_publish()
+        self.assertEqual(status["state"], "published")
+        self.assertEqual(len(status["languages"]), 2)
+        payloads = [b for _, p, b in self.remote.calls if p == "/api/admin/imports"]
+        self.assertEqual([p["target_lang"] for p in payloads], ["en", "fr"])
+        self.assertEqual(payloads[1]["title"], "Titre français")
+        self.assertIn("Une traduction", payloads[1]["subtitles_vtt"])
+        self.assertNotEqual(payloads[0]["sha256"], payloads[1]["sha256"])
+        self.assertEqual(payloads[0]["original_sha256"], deendub.file_sha256(self.source))
+        self.assertEqual(payloads[0]["original_sha256"], payloads[1]["original_sha256"])
+        self.assertEqual(json.dumps(self.job_data, ensure_ascii=False), before)
+        self.assertNotIn("private-", json.dumps(status))
+
+    def test_batch_retry_preserves_successes_and_private_upload_checkpoints(self):
+        self.add_french()
+        self.body["languages"] = ["ar-en", "ar-fr"]
+        en_remote, fr_remote = FakeRemote(), FakeRemote()
+        fr_remote.fail_part = 1
+        count = iter([en_remote, fr_remote, en_remote, fr_remote])
+        self.publisher.remote_factory = lambda token: next(count)
+        first = self.run_publish()
+        self.assertEqual(first["state"], "error")
+        self.assertEqual([x["state"] for x in first["languages"]], ["published", "error"])
+        uploads = dict(en_remote.uploads)
+        fr_remote.fail_part = None
+        self.publisher = deendub.Publisher(self.root, self.workspace, lambda token: next(count))
+        self.assertEqual(self.run_publish()["state"], "published")
+        self.assertEqual(en_remote.uploads, uploads)
+
+    def test_batch_rejects_unfinished_or_unknown_languages_before_network(self):
+        self.job_data["tracks"] = {"ar-ur": {"outputs": [], "stage": "review"}}
+        for values in (["ar-ur"], ["ar-es"], ["ar-en", "ar-en"], "ar-en"):
+            with self.assertRaises(deendub.PublishError):
+                self.publisher.start("test-job", self.job, self.job_data, {**self.body, "languages": values})
+        self.assertFalse(self.remote.calls)
+
+    def test_language_readiness_and_snapshot_do_not_inherit_another_tracks_metadata(self):
+        self.add_french()
+        self.job_data.update(flex_plan=[{"a": 0}], share={"title": "English"}, active_run=6)
+        snapshot = deendub.language_snapshots(self.job_data)["ar-fr"]
+        self.assertNotIn("flex_plan", snapshot)
+        self.assertNotIn("active_run", snapshot)
+        items = deendub.publish_languages(self.job, self.job_data, self.workspace)
+        self.assertEqual([x["language"] for x in items], ["en", "fr"])
+        self.assertTrue(all(x["ready"] for x in items))
+        self.assertEqual(items[1]["path"], "output/fr/dubbed_burned.mp4")
+
+    def test_every_new_target_is_sent_without_falling_back_to_english(self):
+        for code in ("fr", "es", "ur", "pt"):
+            with self.subTest(code=code):
+                self.remote.calls.clear()
+                self.job_data["direction"] = "ar-" + code
+                self.assertEqual(self.run_publish()["state"], "published")
+                payload = next(b for _, p, b in self.remote.calls if p == "/api/admin/imports")
+                self.assertEqual(payload["target_lang"], code)
+
     def test_publish_snapshots_metadata_uploads_media_and_no_generation(self):
         status = self.run_publish()
         self.assertEqual(status["state"], "published")
@@ -234,11 +303,23 @@ class PublisherTests(unittest.TestCase):
     def test_reverse_direction_uses_translated_logical_en_track(self):
         self.job_data["direction"] = "en-ar"
         self.subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nالترجمة\n", encoding="utf-8")
+        (self.output.parent / "subs_ar.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nOriginal English\n", encoding="utf-8")
+        self.job_data["outputs"].append("output/subs_ar.srt")
         self.run_publish()
         payload = self.remote.calls[0][2]
         self.assertEqual(payload["target_lang"], "ar")
         self.assertEqual(payload["source_lang"], "en")
         self.assertIn("الترجمة", payload["subtitles_vtt"])
+        self.assertNotIn("Original English", payload["subtitles_vtt"])
+
+    def test_new_reverse_and_archived_exports_use_named_arabic_subtitles(self):
+        for directory, naming in (("output/ar", None), ("runs/8/output", "language")):
+            folder = self.job / directory
+            folder.mkdir(parents=True)
+            (folder / "subs_ar.srt").write_text("Arabic target", encoding="utf-8")
+            (folder / "subs_en.srt").write_text("English source", encoding="utf-8")
+            outputs = [directory + "/subs_ar.srt", directory + "/subs_en.srt"]
+            self.assertIn("Arabic target", deendub.subtitles_for(self.job, outputs, "ar", self.workspace, naming))
 
     def test_already_published_video_backfills_original_without_uploading_dub_again(self):
         self.remote.published = self.remote.video_done = self.remote.thumb_done = True
@@ -410,7 +491,7 @@ class ServerConcurrencyTests(unittest.TestCase):
         # Compile the real route functions without booting the GPU/server dependencies.
         source = (Path(__file__).resolve().parents[1] / "server.py").read_text(encoding="utf-8")
         wanted = {"preserve_publishing_output", "start_run", "start_prepare", "set_direction",
-                  "activate_run", "delete_run"}
+                  "activate_run", "delete_run", "save_share_text"}
         functions = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name in wanted]
         for fn in functions:
             fn.decorator_list = [d for d in fn.decorator_list
@@ -427,10 +508,33 @@ class ServerConcurrencyTests(unittest.TestCase):
         exec(compile(ast.Module(body=functions, type_ignores=[]), "server.py", "exec"), context)
         for name, args in [("start_run", ("job", "render")), ("start_prepare", ("job",)),
                            ("set_direction", ("job", {"direction": "en-ar"})),
-                           ("activate_run", ("job", 1)), ("delete_run", ("job", 1))]:
+                           ("activate_run", ("job", 1)), ("delete_run", ("job", 1)),
+                           ("save_share_text", ("job", {"direction": "ar-en", "title": "title", "description": "desc"}))]:
             with self.subTest(name=name), self.assertRaises(HttpError) as caught:
                 context[name](*args)
             self.assertEqual(caught.exception.status_code, 409)
+
+    def test_metadata_save_rejects_a_stale_language_without_overwriting_the_open_track(self):
+        from types import SimpleNamespace
+        source = (Path(__file__).resolve().parents[1] / "server.py").read_text(encoding="utf-8")
+        fn = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "save_share_text")
+        fn.decorator_list = []
+        class HttpError(Exception):
+            def __init__(self, status, detail):
+                self.status_code = status
+        saved = []
+        job = SimpleNamespace(data={"direction": "ar-fr", "share": {"title": "French title"}}, save=lambda: saved.append(True))
+        context = {"HTTPException": HttpError, "Body": lambda *a: None, "get_job": lambda _: job,
+                   "pipeline": SimpleNamespace(direction=lambda j: j.data["direction"]), "tasks": {}}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "server.py", "exec"), context)
+        with self.assertRaises(HttpError) as caught:
+            context["save_share_text"]("job", {"direction": "ar-en", "title": "Wrong", "description": "Wrong"})
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(job.data["share"]["title"], "French title")
+        self.assertFalse(saved)
+        out = context["save_share_text"]("job", {"direction": "ar-fr", "title": " Correct ", "description": " Description "})
+        self.assertEqual(out, {"title": "Correct", "description": "Description"})
+        self.assertEqual(saved, [True])
 
 
 class TimingMetadataTests(unittest.TestCase):

@@ -298,7 +298,9 @@ async def lang(request: Request):
             if models.get("lang") is None:
                 from faster_whisper import WhisperModel
                 models["lang"] = WhisperModel(LANG_MODEL, device="cpu", compute_type="int8", download_root=WHISPER_CACHE)
-            segs, info = models["lang"].transcribe(path, beam_size=1, without_timestamps=True)
+            # language=xx: transcribe as that language (checking a French take says its words), else guess
+            segs, info = models["lang"].transcribe(path, beam_size=1, without_timestamps=True,
+                                                   language=(args.get("language") or None))
             text = " ".join(s.text for s in segs).strip()        # what is actually said, in its own script
     finally:
         os.remove(path)

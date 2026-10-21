@@ -18,6 +18,7 @@ from . import checks, crosscheck
 from .checks import DHIKR_RE, TAG_RE, dhikr_parts, spoken
 from .backends import ChatLLM, SpeechWorker
 from .config import WORKSPACE, Settings
+from .languages import DIRECTIONS, LANGUAGES, direction_codes, target_language, voice_engine
 from . import render
 
 SR = 24000
@@ -92,7 +93,6 @@ STEP_STAGES = {"transcribe": ["extract", "clean", "asr", "asr2", "speakers"], "p
 # Dub direction, chosen per video when it is added. A line keeps its source text in "ar" and the dubbed text in "en"
 # whichever way it goes (the names date from Arabic -> English); for English -> Arabic, "ar" holds the English
 # transcript and "en" the Arabic dub.
-DIRECTIONS = {"ar-en": ("Arabic", "English"), "en-ar": ("English", "Arabic")}
 
 
 def direction(job: Job):
@@ -105,6 +105,17 @@ def for_direction(job: Job, s: Settings):
     recognisers can't), the Arabic-only steps (proofread, tashkeel, kept dhikr, questioner detection) are off, and
     every speaker is voiced in Arabic copying the speaker's own voice, by Chatterbox Multilingual or Higgs 3
     (Settings.ar_voice_engine; the other engines have no Arabic)."""
+    if target_language(direction(job)) in ("fr", "es", "ur", "pt"):
+        import copy
+        s = copy.deepcopy(s)
+        target = target_language(direction(job))
+        engine = voice_engine(target, getattr(s, f"{target}_voice_engine", None))
+        if engine == "chatterbox":
+            voice = {"engine": "chatterbox", "voice": "clone", "lang": target, "emotion": 0.5, "speed": 1.0}
+        else:
+            voice = {"engine": "higgs", "voice": "clone", "lang": target, "follow_line": True, "speed": 1.0}
+        s.voices = {sp: dict(voice) for sp in (s.voices or {"S1": {}})}
+        return s
     if direction(job) != "en-ar":
         return s
     import copy
@@ -124,7 +135,7 @@ def for_direction(job: Job, s: Settings):
 def mark_step(job: Job, step, model):
     """Remember which model produced a step and when, so the UI can show it and flag later steps as out of date."""
     job.data.setdefault("steps", {})[step] = {"model": model, "at": datetime.datetime.now().isoformat(timespec="seconds")}
-DUB_STAGES = [("tts", "Generate voices"), ("mix", "Build English track"), ("render", "Subtitles and video")]
+DUB_STAGES = [("tts", "Generate voices"), ("mix", "Build dubbed audio"), ("render", "Subtitles and video")]
 
 
 def prepare_stages(s: Settings):
@@ -271,6 +282,8 @@ def transcribe(job: Job, s: Settings, log=print, on_stage=_noop_stage):
         log(f"  Whisper passes disagree on {sum(1 for u in job.units if u['asr_diff'])} line(s)")
     job.data["duration"] = duration_of(job.source)
     job.data["asr_model"] = s.whisper_model
+    from . import tracks
+    tracks.remember_source(job)              # every dub language starts from these lines
     job.data["stage"] = "transcribed"
     job.data.pop("proofed_from_pieces", None)
     mark_step(job, "transcribe", s.whisper_model)
@@ -778,6 +791,76 @@ A formula split across two lines is marked in each line for the words that line 
 (صلى الله عليه وسلم, رضي الله عنه) are not dhikr: translate them as usual. Copy the same {{...}} into "say"."""
 
 
+# Arabic -> French. The reply keeps the field name "en" for the dubbed text (as English -> Arabic keeps "ar"/"en"),
+# so the rest of the app is unchanged.
+FR_PROMPT = """You translate a short Islamic video for a French dub. The input is a speech-recognition transcript of
+the speaker's Arabic, which may be colloquial dialect (for example Egyptian). [S1], [S2] … are the speakers. Read the
+whole talk first.
+
+- Translate faithfully and completely into natural, spoken French: the speaker's exact meaning, tone and point of
+  view. Do not add, soften, explain or summarise. Keep every negation and prohibition.
+- Speak as the speaker speaks, in the same register (casual dialect stays conversational). Use "vous" or "tu" as the
+  speaker addresses his audience.
+- Use the usual French renderings of Islamic terms and honorifics: Allah, le Prophète (paix et bénédictions sur lui),
+  qu'Allah l'agrée, le Coran, la sourate, le hadith, la Sunna, la prière de Fajr, insha'Allah …
+- Names take their usual French spelling (Mouhammad, Oumar, Aïcha, Abou Bakr, Al-Boukhari, Mouslim).
+- The transcript is accurate: translate it as written.
+- Write only the words to be spoken: no tags, labels or stage directions."""
+
+TASK_LINES_FR = """The numbered lines are consecutive pieces of one talk; a sentence can run across lines. Translate each line.
+
+Each line is voiced as a separate take, so end every line's French at a natural pause: the end of a sentence or of a
+clause. Never end a line on a dangling word (ô, et, ou, mais, donc, de, le, la, les, à, que, qui): move it to the start
+of the next line. A phrase that runs across two lines (a call like "Ô Toi le Très-Aimant", a name with its title) goes
+whole into one of them. Keep the meaning in the line where it is said; only these small words move.
+
+When the speaker means remembering Allah as a practice (ذكر الله، الذكر، الأذكار، اذكروا الله، يذكرون الله), use the
+word dhikr: "faire le dhikr d'Allah", "les assemblées de dhikr". Ordinary remembering stays "se souvenir".
+
+"say" is what the French voice reads: the same French as "en", with every Arabic name and Arabic term in double quotes
+so the voice says it as one name, e.g.
+  en:  Sayyidi Ali ibn Abi Talib, qu'Allah l'agrée, entra un jour à la mosquée.
+  say: Sayyidi "Ali ibn Abi Talib", qu'Allah l'agrée, entra un jour à la mosquée.
+Give "say" only when the line has an Arabic name or term; "Allah" alone needs no quotes.
+
+Return ONLY a JSON array: [{"id": <id>, "en": "<French>", "say": "<the French with Arabic names and terms in quotes>"}]"""
+
+DHIKR_TASK_FR = DHIKR_TASK.replace("voiced in English", "voiced in French").replace("<their English meaning>", "<their meaning in French>") \
+    .replace("|There is no god but Allah, and Allah is the Greatest}}", "|Il n'y a de divinité qu'Allah, et Allah est le plus Grand}}") \
+    .replace("Whoever says {{", "Quiconque dit {{").replace('("he said", "whoever says", "these five")', '("il a dit", "quiconque dit", "ces cinq")')
+
+
+def target_translation_prompt(target, keep_dhikr=False, style_notes=""):
+    """New target languages share one faithful translation contract and stable JSON fields."""
+    name = "Brazilian Portuguese" if target == "pt" else LANGUAGES[target]["name"]
+    script = ("Write natural Urdu in its Urdu Arabic script, never Roman Urdu. Keep names and established Islamic "
+              "terms in their normal Urdu forms, including اللہ، ذکر، حدیث، سنت، دعا، قرآن. The optional say field "
+              "must contain the same Urdu words and script; do not replace them with Latin phonetics."
+              if target == "ur" else
+              "Use normal target-language spelling and accents. Preserve Allah and Islamic practice terms such as "
+              "dhikr, salah, hadith, Sunnah and dua when that is what the speaker says; do not flatten dhikr into "
+              "ordinary remembering. Ordinary remembering stays the ordinary verb in the target language. Use "
+              "established target-language forms for names. The optional say field may adjust pronunciation of "
+              "names only; it must keep the same translated words and meaning, not switch language.")
+    prompt = f"""Translate this Arabic Islamic talk into natural spoken {name} for a dub.
+Read the entire talk for context. Translate every numbered line faithfully, retaining the speaker's point of view,
+register, every negation, warning, condition and quoted attribution. Do not add rulings, explanations or claims,
+soften the meaning, summarize, or invent Quran/hadith wording. Translate the supplied transcript as written.
+{script}
+End lines at natural clause boundaries; do not leave a dangling conjunction or article. Keep the meaning in the
+line where it is spoken. Write only spoken words, without stage directions or speaker labels.
+Return ONLY a JSON array: [{{"id": <id>, "en": "<the {name} translation>", "say": "<optional same-language speech text>"}}].
+The field name en is a storage key: its content MUST be {name}, never English."""
+    if keep_dhikr:
+        prompt += f"""\nWhen the speaker actually recites a fixed dhikr, dua or Quran phrase, preserve that exact source
+Arabic audio using {{{{<exact Arabic words from this line>|<their meaning in {name}>}}}} inside en.
+Only the recited formula goes inside the marker, not surrounding narration. Never invent or correct its wording.
+Outside those markers use {name}. Preserve markers unchanged in say when provided."""
+    if style_notes:
+        prompt += "\nStyle notes (do not override faithful translation): " + style_notes
+    return prompt
+
+
 def system_prompt(s: Settings, task):
     """The user's translation prompt (or the built-in one), style notes, then the fixed task and reply format."""
     notes = "\n\nStyle notes: " + s.style_notes if s.style_notes else ""
@@ -849,7 +932,7 @@ def fetch_captions(job: Job, log=print):
     job.data["captions"] ({"file", "kind"} or None once tried). Proofread uses them as a second opinion: Sonnet
     settles each word where they and the recogniser disagree. Arabic -> English videos only."""
     url = job.data.get("source_url")
-    if "captions" in job.data or not url or direction(job) != "ar-en":
+    if "captions" in job.data or not url or not direction(job).startswith("ar-"):
         return job.data.get("captions")
     found = None
     for kind, flag in (("creator", "--write-subs"), ("auto", "--write-auto-subs")):
@@ -1100,6 +1183,8 @@ def proofread(job: Job, s: Settings, log=print, on_stage=_noop_stage):
         + (f", {skipped} line(s) the model never returned" if skipped else "") + ".")
     job.data["stage"] = "proofread"
     mark_step(job, "proofread", model)
+    from . import tracks
+    tracks.remember_source(job)              # every dub language starts from these lines
     job.save()
 
 
@@ -1111,10 +1196,18 @@ def translate(job: Job, s: Settings, glossary=None, log=print, only_ids=None, on
     """Step 3: translate the lines as they are (after proofreading or the reviewer's edits), one call per batch.
     The translator never changes the Arabic."""
     on_stage("translate")
+    if only_ids is None and not any((u.get("en") or "").strip() for u in job.units):
+        from . import tracks
+        tracks.remember_source(job)          # the reviewed source lines (edits included), before any language
     gpu_for_llm(s, s.llm_model, log)
     llm = ChatLLM.for_settings(s)
     to_arabic = direction(job) == "en-ar"
-    system = EN_AR_PROMPT if to_arabic else system_prompt(s, TASK_LINES + (DHIKR_TASK if s.keep_dhikr else ""))
+    if direction(job) == "ar-fr":
+        system = FR_PROMPT + "\n\n" + TASK_LINES_FR + (DHIKR_TASK_FR if s.keep_dhikr else "")
+    elif target_language(direction(job)) in ("es", "ur", "pt"):
+        system = target_translation_prompt(target_language(direction(job)), s.keep_dhikr, s.style_notes)
+    else:
+        system = EN_AR_PROMPT if to_arabic else system_prompt(s, TASK_LINES + (DHIKR_TASK if s.keep_dhikr else ""))
     todo = [u for u in job.units if only_ids is None or u["id"] in only_ids]
     by_id = {u["id"]: u for u in job.units}
     size = len(todo) if len(todo) <= 60 else s.lines_per_request      # a short video goes in one request
@@ -1131,13 +1224,16 @@ def translate(job: Job, s: Settings, glossary=None, log=print, only_ids=None, on
                 continue
             en = str(o.get("ar" if to_arabic else "en") or "").strip()   # the dubbed text, whichever language
             u["en"], u["say"], u["say_for"] = en, str(o.get("say") or "").strip(), en
+            u["target_language"] = target_language(direction(job))
+            u["source_language"] = direction_codes(direction(job))[0]
             u["ar_translated"] = u["ar"]      # the Arabic this English came from (shown as "before")
             u["asr_diff"] = []          # settled
     if s.free_vram_between_stages or is_local(s.llm_model):
         ChatLLM.for_settings(s).unload()
     if s.keep_dhikr and only_ids is None:
         split_dhikr(job, log)
-    checks.check_all(job.units, [])     # review hints only (negations, length); no glossary file any more
+    checks.check_all(job.units, [], source_language=direction_codes(direction(job))[0],
+                     target_language=target_language(direction(job)))
     job.data["stage"] = "translated"
     job.data["translation_model"] = s.llm_model
     if only_ids is None:
@@ -1187,11 +1283,19 @@ def shorten(job: Job, s: Settings, ids, log=print, words_per_second=2.6, glossar
     lines = []
     for u in todo:
         budget = (budgets or {}).get(u["id"]) or max(3, int((u["end"] - u["start"]) * words_per_second * s.max_speedup))
-        lines.append(f'{u["id"]}. (max {budget} words) Arabic: {u["ar"]}\n   English: {u["en"]}')
+        source_name, target_name = DIRECTIONS[direction(job)]
+        lines.append(f'{u["id"]}. (max {budget} words) {source_name}: {u["ar"]}\n   {target_name}: {u["en"]}')
     log(f"Shortening {len(todo)} line(s) with {model}…")
     gl = "\n".join(f"- «{t['ar']}» = {' / '.join(t['en'])}" for t in (glossary or [])
                    if any(t["ar"] in u["ar"] for u in todo))
     system = SHORTEN + ("\nUse these exact renderings when the term appears:\n" + gl if gl else "")
+    if direction(job) == "ar-fr":
+        system = system.replace("English dubbing lines", "French dubbing lines") + "\nThe lines are in French: keep them in French."
+    elif target_language(direction(job)) != "en":
+        target = target_language(direction(job))
+        name = "Brazilian Portuguese" if target == "pt" else LANGUAGES[target]["name"]
+        system = SHORTEN.replace("English dubbing lines", f"{name} dubbing lines")
+        system += f"\nKeep the shortened text in {name}, preserving its script, Islamic terms and any {{{{Arabic|meaning}}}} markers."
     text = llm.chat(model, system, "\n".join(lines), 0.2)
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
     arr = json.loads(text[text.index("["): text.rindex("]") + 1])
@@ -1207,7 +1311,7 @@ def shorten(job: Job, s: Settings, ids, log=print, words_per_second=2.6, glossar
 
 
 def too_long_ids(job: Job):
-    return [u["id"] for u in job.units if any(w.startswith("English long") for w in u.get("warnings", []))]
+    return [u["id"] for u in job.units if any(re.match(r"^\w+ long", w) for w in u.get("warnings", []))]
 
 
 # ------------------------------------------------------------------ 3. dub
@@ -1494,8 +1598,8 @@ def slot_of(job: Job, u):
 def say_matches(en, say):
     """'say' must be the English with only the Arabic words respelled. Some models transliterate the whole Arabic
     line instead ("Qum ajlis. Thum yadrib..."): then most of the English words are missing from it."""
-    ew = set(re.findall(r"[a-z]+", en.lower())) - {"a", "an", "the", "of", "to", "and"}
-    sw = set(re.findall(r"[a-z]+", say.lower()))
+    ew = set(language_words(en)) - {"a", "an", "the", "of", "to", "and"}
+    sw = set(language_words(say))
     return not ew or len(ew & sw) / len(ew) >= 0.5
 
 
@@ -1840,7 +1944,7 @@ def _chunks(text):
     letters = lambda t: len(re.sub(r"[\W\d_ً-ْٰ]", "", t))
     if letters(text) <= CHUNK_LETTERS * 1.3:
         return [text]
-    sents = [x for x in re.split(r"(?<=[.!?؟،,;:])\s+", text.strip()) if x.strip()]
+    sents = [x for x in re.split(r"(?<=[.!?؟،,;:۔])\s+", text.strip()) if x.strip()]
     out = []
     for x in sents:
         if out and letters(out[-1]) + letters(x) <= CHUNK_LETTERS:
@@ -1915,6 +2019,28 @@ LINE_REF_MAX_S = 10.0          # Higgs per-line reference: at most this much of 
 VOICE_TAKES = 3
 
 
+FOREIGN_WORDS_MIN = 0.3     # share of a non-English line's words a take must be heard saying
+
+
+def language_words(text):
+    """Unicode words, ignoring accents/diacritics without dropping Urdu or Arabic letters."""
+    import unicodedata
+    text = "".join(c for c in unicodedata.normalize("NFKD", (text or "").lower())
+                   if not unicodedata.combining(c))
+    return re.findall(r"[^\W\d_]+", text, flags=re.UNICODE)
+
+
+def words_said(expected, heard):
+    """Share of the expected line's words (3+ letters, accents and quotes ignored) that were heard, matching on the
+    first 4 letters so a small Whisper's spelling slips still count."""
+    def words(t):
+        return [w for w in language_words(t) if len(w) >= 3]
+    exp, got = words(spoken(expected)), {w[:4] for w in words(heard)}
+    if len(exp) < 3:            # too few words to judge (a small Whisper misses a word in three)
+        return 1.0
+    return sum(w[:4] in got for w in exp) / len(exp)
+
+
 class Voicer:
     """Voices lines with IndexTTS / Chatterbox / Breeze, preparing each speaker's voice sample once.
 
@@ -1933,7 +2059,13 @@ class Voicer:
         self.cleans, self.anchors = {}, {}
 
     def voice_of(self, u):
-        return self.s.voices.get(u["speaker"]) or next(iter(self.s.voices.values()))
+        voice = self.s.voices.get(u["speaker"]) or next(iter(self.s.voices.values()))
+        target = target_language(direction(self.job))
+        if target != "en":
+            voice_engine(target, voice.get("engine"))
+            if voice.get("lang") != target:
+                voice = {**voice, "lang": target}
+        return voice
 
     def clone_of(self, u):
         if u["speaker"] not in self.clones:
@@ -2056,7 +2188,7 @@ class Voicer:
                 plain = True
                 wav = self._take(u, seed + 1000 * k, v, text, plain)
             last = wav
-            if check_lang and not self.right_language(wav, v.get("lang") or "en"):
+            if check_lang and not self.right_language(wav, v.get("lang") or "en", text or self.text_for(u, v)[0]):
                 self.log(f"  line {u['id']}: take {k + 1} came out in the wrong language; voicing it again"
                          + (" with the usual voice sample" if follows and k + 1 == tries - 1 else ""))
                 continue
@@ -2081,13 +2213,28 @@ class Voicer:
                 break
             self.log(f"  line {u['id']}: take {k + 1} doesn't sound like the speaker (match {sim:.2f}), voicing it again")
         if best is None:
+            if least is None and check_lang and v.get("lang") in ("es", "ur", "pt"):
+                raise RuntimeError(f"The voice did not produce a verified {LANGUAGES[v['lang']]['name']} take. Retry this line.")
             self.log(f"  line {u['id']}: no clean take after {tries} tries; check this line")
             return least[1] if least else last
         self.last_sim = best[0]
         return best[1]
 
-    def right_language(self, wav_bytes, lang):
-        """The take is in the dub's language: English (no more than 10% Arabic letters heard), or Arabic."""
+    def right_language(self, wav_bytes, lang, expected=""):
+        """The take is in the dub's language: English (no more than 25% Arabic letters heard), Arabic, or another
+        language (French): heard as that language, it says at least FOREIGN_WORDS_MIN of the line's words. The
+        language guess alone calls French full of Arabic names ("Al-Boukhari et Mouslim…") Arabic; a take where
+        Higgs repeats its Arabic sample says none of the French words."""
+        if lang not in ("ar", "en") and expected:
+            tmp = self.job.path("work", "lang_check.wav")
+            tmp.write_bytes(wav_bytes)
+            try:
+                heard = self.sw.heard_as(tmp, lang)
+            except Exception:  # noqa: BLE001 - a safeguard; never fail the dub over it
+                return True
+            finally:
+                tmp.unlink(missing_ok=True)
+            return words_said(expected, heard) >= FOREIGN_WORDS_MIN
         if lang != "ar":
             return self.is_english(wav_bytes)
         tmp = self.job.path("work", "lang_check.wav")
@@ -2219,7 +2366,7 @@ MAX_JOIN_S = 30.0          # lines joined so a sentence is voiced in one take st
 
 
 def _ends_sentence(text):
-    return bool(re.search(r"[.?!…؟][\"'”’)\]]*\s*$", (text or "").strip()))
+    return bool(re.search(r"[.?!…؟۔][\"'”’)\]]*\s*$", (text or "").strip()))
 
 
 def join_split_sentences(job: Job, log=print):

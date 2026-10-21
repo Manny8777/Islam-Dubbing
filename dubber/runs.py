@@ -9,11 +9,12 @@ import json
 import shutil
 
 from .config import Settings, normalize_voices
+from .languages import DIRECTIONS
 
 # Settings a run can override (shown in the run panel).
 RUN_FIELDS = ["clean_audio", "clean_background_db", "whisper_model", "beam_size", "vad_filter", "asr_second_pass", "guess_speakers", "stop_at", "pause_ms", "smart_blocks", "tone_from_audio",
               "proof_model", "tashkeel", "proofread_arabic",
-              "llm_model", "temperature", "keep_dhikr", "ar_voice_engine", "voices", "clean_reference", "max_speedup", "max_natural_speed", "squeeze_pauses", "fast_retake", "video_flex", "max_video_stretch", "video_shrink", "max_video_shrink", "burn_subtitles",
+              "llm_model", "temperature", "keep_dhikr", "ar_voice_engine", "fr_voice_engine", "es_voice_engine", "ur_voice_engine", "pt_voice_engine", "voices", "clean_reference", "max_speedup", "max_natural_speed", "squeeze_pauses", "fast_retake", "video_flex", "max_video_stretch", "video_shrink", "max_video_shrink", "burn_subtitles",
               "subtitle_languages", "subtitle_style", "deendub_logo", "caption_scale", "original_audio_db", "keep_background", "background_db", "fill_gaps"]
 KINDS = {
     "transcribe": "Transcribe",
@@ -65,7 +66,8 @@ def new_run(job, kind, cfg):
     rs = runs(job)
     rid = max([r["id"] for r in rs] or [0]) + 1
     r = {"id": rid, "kind": kind, "kind_label": KINDS.get(kind, kind), "config": cfg, "label": label_of(kind, cfg),
-         "created": _now(), "status": "queued", "outputs": [], "note": "", "star": False, "based_on": job.data.get("active_run")}
+         "created": _now(), "status": "queued", "outputs": [], "note": "", "star": False, "based_on": job.data.get("active_run"),
+         "direction": job.data.get("direction", "ar-en")}
     rs.append(r)
     job.save()
     return r
@@ -80,6 +82,16 @@ def get_run(job, rid):
 
 def snapshot(job, r):
     """Copy the job's current lines and outputs into runs/<id>/."""
+    current_outputs = job.data.get("outputs", [])
+    target = (job.data.get("direction") or "ar-en").split("-")[1]
+    if any(rel.replace("\\", "/").startswith(f"output/{target}/") for rel in current_outputs):
+        r["subtitle_naming"] = "language"
+    elif any(rel.replace("\\", "/").startswith("output/") for rel in current_outputs):
+        r["subtitle_naming"] = "logical"
+    elif r.get("subtitle_naming") not in {"language", "logical"}:
+        source_run = next((other for other in runs(job) if other is not r and
+                           set(other.get("outputs", [])) & set(current_outputs)), {})
+        r["subtitle_naming"] = source_run.get("subtitle_naming", "logical")
     d = job.dir / "runs" / str(r["id"])
     if d.exists():
         shutil.rmtree(d)
@@ -118,6 +130,9 @@ def ensure_base(job, s: Settings):
 
 def activate(job, rid):
     r = get_run(job, rid)
+    if r.get("direction") and r["direction"] != (job.data.get("direction") or "ar-en"):
+        from . import tracks
+        tracks.switch(job, r["direction"])       # a run of another language: open that language first
     f = job.dir / "runs" / str(r["id"]) / "units.json"
     if not f.exists():
         raise KeyError(f"run {rid} has no saved lines")
@@ -125,7 +140,7 @@ def activate(job, rid):
     job.data["outputs"] = list(r["outputs"])
     job.data["active_run"] = r["id"]
     job.data["translation_model"] = r.get("translation_model") or r["config"].get("llm_model")
-    if r.get("direction") in {"ar-en", "en-ar"}:
+    if r.get("direction") in DIRECTIONS:
         job.data["direction"] = r["direction"]
     if r.get("duration") is not None:
         job.data["duration"] = r["duration"]

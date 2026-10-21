@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 import uuid
 
 import requests
+from .languages import DIRECTIONS, LANGUAGES, direction_codes
+from .tracks import TRACK_KEYS
 
 BASE = "https://deendub.com"
 MAX_VIDEO = 300 * 1024 * 1024
@@ -96,13 +98,15 @@ def output_context(job_dir, job_data, selected, output_hash):
     archived = next((r for r in records if relative in r.get("outputs", [])), None)
     if archived:
         return {"direction": archived.get("direction", job_data.get("direction", "ar-en")),
-                "flex_plan": archived.get("flex_plan")}
+                "flex_plan": archived.get("flex_plan"),
+                **({"subtitle_naming": archived["subtitle_naming"]} if archived.get("subtitle_naming") else {})}
     context = {"direction": job_data.get("direction", "ar-en"), "flex_plan": None}
     if not relative.startswith("output/"):
         return context
     if not records:
         context["flex_plan"] = job_data.get("flex_plan")
         return context
+    records = [r for r in records if r.get("direction", context["direction"]) == context["direction"]]
     completed = [r for r in records if r.get("status") == "done" and r.get("outputs")]
     if not completed:
         return context
@@ -154,6 +158,48 @@ def metadata(body):
     return {"path": body.get("path"), "title": title.strip(), "description": description.strip()}
 
 
+def language_snapshots(job_data):
+    """Read each track without changing the user's open language or project."""
+    current = job_data.get("direction") or "ar-en"
+    if current not in DIRECTIONS:
+        raise PublishError("This video's language is not supported.")
+    result = {current: copy.deepcopy(job_data)}
+    for direction, track in (job_data.get("tracks") or {}).items():
+        if direction == current or direction not in DIRECTIONS or direction.split("-")[0] != current.split("-")[0]:
+            continue
+        snapshot = copy.deepcopy(job_data)
+        for key in TRACK_KEYS:
+            snapshot.pop(key, None)
+            if key in track:
+                snapshot[key] = copy.deepcopy(track[key])
+        snapshot["direction"] = direction
+        result[direction] = snapshot
+    return result
+
+
+def publish_languages(job_dir, job_data, workspace):
+    result = []
+    for direction, data in language_snapshots(job_data).items():
+        language = direction_codes(direction)[1]
+        outputs = data.get("outputs") or []
+        videos = sorted((p for p in outputs if isinstance(p, str) and p.lower().endswith(".mp4")),
+                        key=lambda p: ("burned" not in p, p))
+        path = None
+        for candidate in videos:
+            try:
+                checked_output(job_dir, outputs, candidate, workspace)
+                path = candidate
+                break
+            except PublishError:
+                continue
+        share = data.get("share") or {}
+        result.append({"direction": direction, "language": language, "label": LANGUAGES[language]["name"],
+                       "ready": bool(path), "path": path,
+                       "title": str(share.get("title") or job_data.get("original_name") or "Untitled video")[:140],
+                       "description": str(share.get("description") or "")[:10000]})
+    return result
+
+
 def probe_video(path):
     try:
         result = subprocess.run(
@@ -181,11 +227,17 @@ def probe_video(path):
         raise PublishError("The finished video could not be checked. Confirm that FFmpeg is installed and the MP4 plays.")
 
 
-def subtitles_for(job_dir, outputs, target_lang, workspace):
+def subtitles_for(job_dir, outputs, target_lang, workspace, naming=None):
     """Use the selected output's subtitle sibling, never a newer mutable transcript."""
     # The renderer keeps logical names: `en` is the translated track even for en-ar.
-    selected = "subs_en.srt"
-    names = [p for p in outputs if isinstance(p, str) and Path(p).name == selected]
+    language_named = naming == "language" or any(
+        f"output/{target_lang}/" in str(p).replace("\\", "/") for p in outputs)
+    # Old reverse-direction exports used subs_en for the Arabic translation and
+    # subs_ar for the English source. Preserve that convention for old archives.
+    target_name = "subs_en.srt" if target_lang == "ar" and not language_named else f"subs_{target_lang}.srt"
+    names = [p for p in outputs if isinstance(p, str) and Path(p).name == target_name]
+    if not names:          # renders made before per-language folders
+        names = [p for p in outputs if isinstance(p, str) and Path(p).name == "subs_en.srt"]
     if not names:
         return None
     directory = Path(job_dir).resolve()
@@ -327,6 +379,23 @@ class Publisher:
             fields = ("state", "progress", "message", "error", "url", "dub_id", "path", "title",
                       "description", "updated_at")
             public = {key: state[key] for key in fields if key in state}
+            if state.get("children"):
+                public["languages"] = []
+                for child in state["children"]:
+                    record = self._read(child["key"])
+                    item = {k: record[k] for k in fields if k in record}
+                    item.update({k: child[k] for k in ("direction", "language", "label")})
+                    if public["state"] == "error" and item.get("state") in ACTIVE:
+                        item.update(state="error", error="Publishing was interrupted. Retry to continue.")
+                    public["languages"].append(item)
+                items = public["languages"]
+                public["progress"] = sum(float(x.get("progress") or 0) for x in items) / len(items)
+                running = next((x for x in items if x.get("state") in ACTIVE), None)
+                if running and public["state"] in ACTIVE:
+                    public["message"] = f"{running['label']} · {running.get('message', 'Preparing')}"
+                published = next((x for x in items if x.get("state") == "published"), None)
+                if published:
+                    public["url"], public["dub_id"] = published.get("url"), published.get("dub_id")
             try:
                 self._token()
                 public["configured"] = True
@@ -340,6 +409,8 @@ class Publisher:
             return bool(thread and thread.is_alive())
 
     def start(self, job_id, job_dir, job_data, body):
+        if "languages" in body:
+            return self._start_languages(job_id, job_dir, job_data, body)
         values = metadata(body)
         output = checked_output(job_dir, job_data.get("outputs", []), values["path"], self.workspace)
         token = self._token()
@@ -359,6 +430,67 @@ class Publisher:
             self.threads[job_id] = thread
             thread.start()
             return self.status(job_id)
+
+    def _start_languages(self, job_id, job_dir, job_data, body):
+        selected = body.get("languages")
+        snapshots = language_snapshots(job_data)
+        if (not isinstance(selected, list) or not selected or len(selected) > len(DIRECTIONS)
+                or any(not isinstance(d, str) or d not in snapshots for d in selected)
+                or len(set(selected)) != len(selected)):
+            raise PublishError("Choose one or more of this video's finished languages.")
+        available = {x["direction"]: x for x in publish_languages(job_dir, job_data, self.workspace)}
+        current = job_data.get("direction") or "ar-en"
+        entries, request = [], []
+        for direction in selected:
+            info = available[direction]
+            if not info["ready"]:
+                raise PublishError(f"Finish rendering {info['label']} before publishing it.")
+            values = metadata(body if direction == current else info)
+            output = checked_output(job_dir, snapshots[direction].get("outputs") or [], values["path"], self.workspace)
+            request.append({"direction": direction, **values})
+            key = f"{job_id}--{direction}"
+            entries.append(({"key": key, **{k: info[k] for k in ("direction", "language", "label")}},
+                            snapshots[direction], output, values))
+        token = self._token()
+        with self.lock:
+            previous = self._read(job_id)
+            if self.active(job_id):
+                if previous.get("request") != request:
+                    raise PublishError("This video is already being published. Wait for it to finish.", 409)
+                return self.status(job_id)
+            for child, data, output, values in entries:
+                checkpoint = self._read(child["key"])
+                # Recover the older single-language publisher's resumable upload.
+                if checkpoint.get("state") == "idle" and previous.get("path") == values["path"]:
+                    checkpoint = previous
+                child_state = {**values, "external_job_id": job_id, "state": "queued", "progress": 0,
+                               "message": "Waiting to publish", "_previous": checkpoint}
+                self._save(child["key"], child_state)
+            state = {"state": "queued", "progress": 0, "message": "Preparing languages",
+                     "request": request, "children": [x[0] for x in entries]}
+            self._save(job_id, state)
+            thread = threading.Thread(target=self._run_languages,
+                                      args=(job_id, Path(job_dir), entries, state, token),
+                                      daemon=True, name=f"publish-{job_id[:32]}")
+            self.threads[job_id] = thread
+            thread.start()
+            return self.status(job_id)
+
+    def _run_languages(self, job_id, job_dir, entries, state, token):
+        try:
+            self._save(job_id, state, state="uploading")
+            for child, data, output, _ in entries:
+                self._run(child["key"], job_dir, data, output, self._read(child["key"]), token)
+            failed = [c["label"] for c, *_ in entries if self._read(c["key"]).get("state") != "published"]
+            if failed:
+                self._save(job_id, state, state="error", message="Some languages need another try",
+                           error="Retry to finish: " + ", ".join(failed) + ". Published languages are saved.")
+            else:
+                self._save(job_id, state, state="published", progress=1,
+                           message=f"Published {len(entries)} language{'s' if len(entries) != 1 else ''} to DeenDub", error=None)
+        except Exception:
+            self._save(job_id, state, state="error", message="Publishing needs another try",
+                       error="Your local videos and completed uploads are safe. Retry to continue.")
 
     def _snapshot(self, job_id, output, prefix=""):
         directory = self._directory(job_id)
@@ -414,7 +546,7 @@ class Publisher:
             snapshot, sha = self._snapshot(job_id, output)
             duration = probe_video(snapshot)
             context = output_context(job_dir, job_data, state["path"], sha)
-            source_lang, target_lang = ("en", "ar") if context["direction"] == "en-ar" else ("ar", "en")
+            source_lang, target_lang = direction_codes(context["direction"])
             original, original_raw, original_sha, original_duration = self._original_snapshot(
                 job_id, job_dir, job_data, state)
             time_map = validated_time_map(context.get("flex_plan"), original_duration, duration)
@@ -438,10 +570,12 @@ class Publisher:
                          source_duration_s=original_duration)
             self._save(job_id, state)
             remote = self.remote_factory(token)
-            subtitle = subtitles_for(job_dir, job_data.get("outputs", []), target_lang, self.workspace)
-            payload = {"sha256": sha, "external_id": f"local:{job_id}:{sha[:20]}",
+            subtitle = subtitles_for(job_dir, job_data.get("outputs", []), target_lang, self.workspace,
+                                     context.get("subtitle_naming"))
+            payload = {"sha256": sha, "external_id": f"local:{state.get('external_job_id', job_id)}:{sha[:20]}",
                        "title": state["title"], "description": state["description"], "duration_s": duration,
-                       "source_lang": source_lang, "target_lang": target_lang}
+                       "source_lang": source_lang, "target_lang": target_lang,
+                       "original_sha256": file_sha256(original_raw)}
             if job_data.get("source_url"):
                 payload["source_url"] = job_data["source_url"]
             if subtitle:

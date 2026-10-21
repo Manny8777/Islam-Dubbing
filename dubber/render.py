@@ -4,6 +4,7 @@ import re
 import subprocess
 
 from .checks import spoken
+from .languages import LANGUAGES, direction_codes
 
 
 def ts(t, ass=False):
@@ -27,7 +28,7 @@ def chunks(text, n):
         size = len(" ".join(cur))
         left = len(ws) - i - 1
         if len(out) < n - 1 and left >= n - 1 - len(out) and (
-                size >= target * 1.15 or (size >= target * 0.6 and re.search(r"[,.;:?!،؛؟]$", w))):
+                size >= target * 1.15 or (size >= target * 0.6 and re.search(r"[,.;:?!،؛؟۔]$", w))):
             out.append(" ".join(cur))
             cur = []
     out.append(" ".join(cur))
@@ -180,12 +181,29 @@ def caption_cover(job, s, width, height):
     return caption_area(job, s, width, height) if job.data.get("cover", s.cover_caption_box) else None
 
 
+ISO3 = {code: language["iso3"] for code, language in LANGUAGES.items()}
+
+
+def subtitle_font(code):
+    if code == "ur":
+        if pathlib.Path("C:/Windows/Fonts/MehrNastaliq.ttf").is_file():
+            return "Mehr Nastaliq Web"
+        return "Noto Nastaliq Urdu"
+    return "Arial"
+
+
+def target_uses_ass(job):
+    # Urdu uses libass/HarfBuzz shaping and Nastaliq positioning, instead of Latin PNG measurements.
+    return direction_codes(job.data.get("direction") or "ar-en")[1] == "ur"
+
+
 def write_subs(job, s, cues, width, height, skip_en=False):
     srt_en, srt_ar = [], []
     for i, (t1, t2, en, ar) in enumerate(cues, 1):
         srt_en += [str(i), f"{ts(t1)} --> {ts(t2)}", en, ""]
         srt_ar += [str(i), f"{ts(t1)} --> {ts(t2)}", ar, ""]
-    en_srt, ar_srt = job.path("output", "subs_en.srt"), job.path("output", "subs_ar.srt")
+    src, tgt = direction_codes(job.data.get("direction") or "ar-en")
+    en_srt, ar_srt = job.path("output", tgt, f"subs_{tgt}.srt"), job.path("output", tgt, f"subs_{src}.srt")
     en_srt.write_text("\n".join(srt_en), encoding="utf-8")
     ar_srt.write_text("\n".join(srt_ar), encoding="utf-8")
 
@@ -193,6 +211,8 @@ def write_subs(job, s, cues, width, height, skip_en=False):
     # English sits low and Arabic above it, each with a translucent background for legibility.
     scale = height / 1024
     en_fs, ar_fs = round(s.en_font_size * scale * s.caption_scale), round(s.ar_font_size * scale * s.caption_scale)
+    if tgt == "ur":
+        en_fs = round(en_fs * 1.4)  # Nastaliq's tall em needs a larger size for comparable readable letters.
     box = caption_area(job, s, width, height)
     if box:
         bx, by, bw, bh = box
@@ -211,13 +231,15 @@ def write_subs(job, s, cues, width, height, skip_en=False):
            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
            "MarginR, MarginV, Encoding",
-           f"Style: AR,Arial,{ar_fs},&H00B8F0FF,&H00B8F0FF,&H00000000,{back},1,0,0,0,100,100,0,0,{border},1,0,"
+           f"Style: AR,{subtitle_font(src)},{ar_fs},&H00B8F0FF,&H00B8F0FF,&H00000000,{back},1,0,0,0,100,100,0,0,{border},1,0,"
            f"{ar_style[0]},{ar_style[1]},{ar_style[2]},{ar_style[3]},1",
-           f"Style: EN,Arial,{en_fs},&H00FFFFFF,&H00FFFFFF,&H00000000,{back},1,0,0,0,100,100,0,0,{border},1,0,"
+           f"Style: EN,{subtitle_font(tgt)},{en_fs},&H00FFFFFF,&H00FFFFFF,&H00000000,{back},1,0,0,0,100,100,0,0,{border},1,0,"
            f"{en_style[0]},{en_style[1]},{en_style[2]},{en_style[3]},1",
            "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     langs = s.subtitle_languages
     for t1, t2, en, ar in cues:
+        ar = str(ar).replace("\r", "").replace("\n", r"\N")
+        en = str(en).replace("\r", "").replace("\n", r"\N")
         if langs in ("both", "ar") and ar:
             hdr.append(f"Dialogue: 0,{ts(t1, 1)},{ts(t2, 1)},AR,,0,0,0,,{ar}")
         if langs in ("both", "en") and en and not skip_en:      # skip_en: drawn in deendub style instead
@@ -291,20 +313,21 @@ def render(job, s, units, duration, tail):
     width, height = video_size(job.source)
     burn = s.burn_subtitles and s.subtitle_languages != "none"
     deen = s.subtitle_style == "deendub"
+    ass_target = target_uses_ass(job)
     cb = job.data.get("caption_box")
     deen_w = None
     if s.subtitle_style == "deendub":
         from .deendub_style import box_text_width
         deen_w = box_text_width(width, cb, s.caption_scale)
-    cues = cues_for(units, s, duration, tail, width, deen_w)
-    en_srt, ar_srt, ass = write_subs(job, s, cues, width, height, skip_en=deen)
+    cues = cues_for(units, s, duration, tail, None if ass_target else width, deen_w)
+    en_srt, ar_srt, ass = write_subs(job, s, cues, width, height, skip_en=deen and not ass_target)
     # deendub style: English captions and the logo as PNG overlays (the site's own look); Arabic stays on libass,
     # which shapes Arabic letters. A caption box set on the Output tab places the captions: centred in it, wrapping
     # at its width (Left / Width sliders) and at its height's middle (Top / Height sliders).
     pics = []
     if deen and (burn or s.deendub_logo):
         from . import deendub_style
-        pics = deendub_style.overlays(job, cues, width, height, captions=burn and s.subtitle_languages in ("both", "en"),
+        pics = deendub_style.overlays(job, cues, width, height, captions=burn and not ass_target and s.subtitle_languages in ("both", "en"),
                                       logo=s.deendub_logo, center_y=(cb[1] + cb[3] / 2) if cb else None,
                                       scale=s.caption_scale, center_x=(cb[0] + cb[2] / 2) if cb else None,
                                       max_w=deen_w)
@@ -343,7 +366,7 @@ def render(job, s, units, duration, tail):
     box = caption_cover(job, s, width, height)
     if box:
         vf.append(f"drawbox=x={box[0]}:y={box[1]}:w={box[2]}:h={box[3]}:color=black:t=fill")
-    if burn and not (deen and s.subtitle_languages == "en"):
+    if burn and not (deen and not ass_target and s.subtitle_languages == "en"):
         vf.append("subtitles=work/subs.ass")       # relative path: avoids escaping Windows drive colons
     first_pic = 2 + (1 if music else 0) + (0 if burn else 2)
     pics, cap_list = caption_track(job, pics, width, height) if pics else ([], None)
@@ -356,7 +379,8 @@ def render(job, s, units, duration, tail):
     if flex:
         mix = flex + ";" + mix
     name = "dubbed_burned.mp4" if burn else "dubbed.mp4"
-    out = job.path("output", name)
+    src, tgt = (job.data.get("direction") or "ar-en").split("-")
+    out = job.path("output", tgt, name)
     cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(job.source), "-i", str(dub)]
     if music:
         cmd += ["-i", str(bg_file)]
@@ -374,8 +398,8 @@ def render(job, s, units, duration, tail):
     cmd += ["-/filter_complex", graph.relative_to(job.dir).as_posix(), "-map", "[v]", "-map", "[a]"]
     if not burn:
         first_sub = 3 if music else 2
-        cmd += ["-map", str(first_sub), "-map", str(first_sub + 1), "-c:s", "mov_text", "-metadata:s:s:0", "language=eng",
-                "-metadata:s:s:1", "language=ara"]
+        cmd += ["-map", str(first_sub), "-map", str(first_sub + 1), "-c:s", "mov_text", "-metadata:s:s:0", f"language={ISO3.get(tgt, tgt)}",
+                "-metadata:s:s:1", f"language={ISO3.get(src, src)}"]
     cmd += ["-c:v", "libx264", "-crf", str(s.video_crf), "-preset", "medium", "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", str(out)]
     subprocess.run(cmd, check=True, cwd=job.dir)

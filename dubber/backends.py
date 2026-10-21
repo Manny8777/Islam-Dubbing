@@ -47,6 +47,13 @@ class SpeechWorker:
         d = r.json()
         return d["language"], d["probability"], d.get("arabic_share")
 
+    def heard_as(self, audio_path, language):
+        """What the engine's small CPU Whisper hears, transcribed as `language` (e.g. "fr")."""
+        with open(audio_path, "rb") as f:
+            r = requests.post(f"{self.url}/lang", data={"language": language}, files={"file": f}, timeout=120)
+        r.raise_for_status()
+        return r.json().get("text") or ""
+
     def transcribe_text(self, audio_path, language="en"):
         with open(audio_path, "rb") as f:
             r = requests.post(f"{self.url}/asr", data={"language": language, "response_format": "text",

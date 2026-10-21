@@ -112,6 +112,10 @@ class Settings:
     deendub_logo: bool = True                       # deendub.com logo bottom-right, as on the site
     ar_voice_engine: str = "chatterbox"              # English -> Arabic videos: chatterbox (Multilingual) | higgs
     fill_gaps: bool = True                          # where nobody is dubbed, the original audio plays (athan, nasheed…)
+    fr_voice_engine: str = "higgs"                 # Arabic -> French: higgs or chatterbox (both clone the speaker)
+    es_voice_engine: str = "higgs"                 # Spanish: Higgs 3 or Chatterbox Multilingual
+    ur_voice_engine: str = "higgs"                 # Urdu: Higgs 3 only among the installed adapters
+    pt_voice_engine: str = "higgs"                 # Brazilian Portuguese: Higgs 3 or Chatterbox Multilingual
     caption_scale: float = 1.0                      # burned caption size: 1.0 = deendub.com's (5.8% of the width)
     cover_caption_box: bool = True                  # paint over captions already burned into the source
     # default subtitle area as fractions of the frame [x, y, w, h] (fits any video size); set from job 121118

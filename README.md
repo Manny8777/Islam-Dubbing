@@ -1,10 +1,16 @@
-# Islamic Talk Dubbing (Arabic → English, fully local)
+# Islamic Talk Dubbing Studio
 
-Dub Arabic lectures and short clips into English on your own gaming GPU. Local engines have no per-minute API fees. Optional cloud models and publishing send only the content needed for those features.
+Dub Arabic lectures and short clips into English, French, Spanish, Urdu or Brazilian Portuguese on your own gaming GPU. English → Arabic is also available. Local voice engines have no per-minute API fees. Optional cloud models and publishing send only the content needed for those features.
+
+Each project shares its original video and source transcript. Add a language from the language tabs; its translation, voice files, render history, title and description stay separate. The main screen follows Source → Language → Review → Output, with advanced settings and past runs in expandable sections.
+
+Higgs Audio 3 is the default voice engine for French, Spanish, Urdu and Portuguese. Chatterbox is an alternative for French, Spanish and Portuguese; it does not support Urdu. Urdu uses right-to-left captions and the installed Mehr Nastaliq font. Translation and pronunciation still need human review before publishing.
 
 ## Publish to DeenDub
 
-On a finished video's **Output** screen, edit its title and description, then click **Publish to DeenDub**. The studio uploads the finished MP4 unchanged, includes the original video and sound for language switching, adds a thumbnail and translated captions, and shows a **View on DeenDub** link. No new dubbing job runs.
+On a finished video's **Output** screen, edit its title and description, choose the ready languages, then click **Publish ready languages**. Each language uses its own saved title, description and preferred finished MP4. The open language uses the fields currently shown. The studio uploads the finished MP4s unchanged, includes the original video and sound, adds thumbnails and translated captions, and shows **View on DeenDub** links. No new dubbing job runs.
+
+Published versions of the exact same original source are linked for DeenDub's audio, download and share language pickers. Matching uses the raw original file's SHA-256 and source language, not a social URL or the finished MP4 hash. Each rendition retains its own timing map. Existing publications can be linked by publishing them again; they keep their IDs. Files that have not finished rendering cannot be selected.
 
 Publishing uses the server's `DEENDUB_ADMIN_TOKEN` environment variable or a private `.deendub-publish.json` containing `admin_token`. Keep that file private; it and `.deendub-publish-state/` are excluded from Git and are not served to the browser. This computer is configured to publish to `https://deendub.com`.
 

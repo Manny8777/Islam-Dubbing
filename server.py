@@ -27,7 +27,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFil
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from dubber import checks, deendub, engines, pipeline, render, runs, system
+from dubber import checks, deendub, engines, pipeline, render, runs, system, tracks
 from dubber.backends import ChatLLM, SpeechWorker
 from dubber.config import ROOT, VOICE_ENGINES, WORKSPACE, Settings
 from dubber.pipeline import Job
@@ -192,7 +192,7 @@ def job_summary(job: Job):
             "stage": job.data.get("stage"), "duration": job.data.get("duration"), "lines": len(units),
             "crit": sev.count("crit"), "warn": sev.count("warn"), "thumb": thumb(job),
             "task": t.view() if t else None, "outputs": job.data.get("outputs", []),
-            "direction": pipeline.direction(job)}
+            "direction": pipeline.direction(job), "languages": tracks.languages(job)}
 
 
 def job_full(job: Job):
@@ -204,6 +204,7 @@ def job_full(job: Job):
         "caption_box": job.data.get("caption_box"), "cover": job.data.get("cover", s.cover_caption_box),
         "active_run": job.data.get("active_run"), "panel_config": job.data.get("panel_config"),
         "steps": job.data.get("steps") or {}, "asr_model": job.data.get("asr_model"), "share": job.data.get("share"),
+        "publish_languages": deendub.publish_languages(job.dir, job.data, WORKSPACE),
         "runs": [dict(r, outputs=[{"url": f"/files/{job.dir.name}/{p}", "name": pathlib.PurePosixPath(p).name} for p in r.get("outputs", [])])
                  for r in reversed(job.data.get("runs", []))],
         "outputs": [{"path": p, "url": f"/files/{job.dir.name}/{p.replace(chr(92), '/')}", "name": pathlib.PureWindowsPath(p).name,
@@ -526,7 +527,13 @@ def create_job_from_url(body: dict = Body(...)):
         raise HTTPException(400, "Paste a full link starting with http:// or https://")
     existing = None if body.get("force") else job_for_url(url)
     if existing:
-        raise HTTPException(409, {"message": "This video is already in the app.", "job": existing})
+        d, msg = body.get("direction"), "This video is already in the app."
+        ej = get_job(existing)
+        busy = (t := tasks.get(existing)) and t.state in ("queued", "running")
+        if d in pipeline.DIRECTIONS and d not in tracks.languages(ej) and not busy and                 d.split("-")[0] == pipeline.direction(ej).split("-")[0]:
+            tracks.switch(ej, d)               # same video, another language: one project, a new language in it
+            msg = f"This video is already in the app: {pipeline.DIRECTIONS[d][1]} added to it."
+        raise HTTPException(409, {"message": msg, "job": existing})
     host = re.sub(r"^https?://(www\.|m\.|mobile\.)?", "", url).split("/")[0]
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     base = f"{re.sub(r'[^A-Za-z0-9_-]+', '_', host)[:30]}_{stamp}"
@@ -626,14 +633,15 @@ def share_text(job_id: str):
     s = Settings.load()
     speech = " ".join(checks.spoken(u.get("en")) for u in job.units if (u.get("en") or "").strip())
     if not speech:
-        raise HTTPException(400, "This video has no English lines yet.")
+        raise HTTPException(400, "Translate this language before writing its title and description.")
     model = "claude-sonnet-5-5" if s.anthropic_api_key else (s.proof_model or s.llm_model)
-    prompt = SHARE_PROMPT
-    if pipeline.direction(job) == "en-ar":
-        prompt = (SHARE_PROMPT.replace("short dubbed Islamic talks (Arabic scholars dubbed into English)",
-                                       "short Islamic talks dubbed from English into Arabic")
-                  .replace("From the English transcript", "From the Arabic transcript")
-                  + "\nWrite the title and the description in Arabic.")
+    source_name, target_name = pipeline.DIRECTIONS[pipeline.direction(job)]
+    if pipeline.direction(job) == "ar-pt":
+        target_name = "Brazilian Portuguese"
+    prompt = (SHARE_PROMPT.replace("short dubbed Islamic talks (Arabic scholars dubbed into English)",
+                                  f"short Islamic talks dubbed from {source_name} into {target_name}")
+              .replace("From the English transcript", f"From the {target_name} transcript")
+              + f"\nWrite the title and the description in {target_name}.")
     try:
         text = ChatLLM.for_settings(s).chat(model, prompt, f"Transcript:\n{speech}", max_tokens=1000)
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
@@ -646,17 +654,46 @@ def share_text(job_id: str):
     return job.data["share"]
 
 
+@app.put("/api/jobs/{job_id}/share-text")
+@preserve_publishing_output
+def save_share_text(job_id: str, body: dict = Body(...)):
+    """Save edits to this language's metadata without making a model request."""
+    job = get_job(job_id)
+    if body.get("direction") != pipeline.direction(job):
+        raise HTTPException(409, "The open language changed. Reopen this language before saving its title.")
+    task = tasks.get(job_id)
+    if task and task.state in ("queued", "running"):
+        raise HTTPException(409, "Wait for this video's current task before editing its title.")
+    title, description = body.get("title"), body.get("description")
+    if not isinstance(title, str) or len(title.strip()) > 140:
+        raise HTTPException(400, "The title must be no longer than 140 characters.")
+    if not isinstance(description, str) or len(description.strip()) > 10000:
+        raise HTTPException(400, "The description must be no longer than 10,000 characters.")
+    job.data["share"] = {**(job.data.get("share") or {}), "title": title.strip(),
+                         "description": description.strip()}
+    job.save()
+    return job.data["share"]
+
+
 @app.put("/api/jobs/{job_id}/direction")
 @preserve_publishing_output
 def set_direction(job_id: str, body: dict = Body(...)):
-    """Arabic -> English or English -> Arabic for this video; takes effect on the next run (from Transcribe)."""
+    """Open (or add) another dub language of this video. Same spoken language (Arabic -> English / French):
+    each language keeps its own lines, voices, history and output/<lang>/ folder, sharing the transcript. A different
+    spoken language (Arabic <-> English) takes effect on the next run from Transcribe."""
     job = get_job(job_id)
     d = body.get("direction")
     if d not in pipeline.DIRECTIONS:
         raise HTTPException(400, "unknown direction")
-    job.data["direction"] = d
-    job.save()
-    return {"direction": d}
+    t = tasks.get(job_id)
+    if t and t.state in ("queued", "running"):
+        raise HTTPException(409, "This video is running; switch language when it has finished.")
+    if job.units and d.split("-")[0] == pipeline.direction(job).split("-")[0]:
+        added = tracks.switch(job, d)
+    else:
+        job.data["direction"], added = d, False
+        job.save()
+    return {"direction": d, "added": added}
 
 
 @app.post("/api/jobs/{job_id}/reveal")
@@ -679,8 +716,9 @@ def deendub_publish_status(job_id: str, request: Request):
     try:
         deendub.require_local_request(request.headers.get("host"), request.headers.get("origin"),
                                      request.client.host if request.client else None)
-        get_job(job_id)
-        return deendub_publisher.status(job_id)
+        job = get_job(job_id)
+        return {**deendub_publisher.status(job_id),
+                "available_languages": deendub.publish_languages(job.dir, job.data, WORKSPACE)}
     except deendub.PublishError as exc:
         raise HTTPException(exc.status, str(exc))
 
@@ -938,7 +976,7 @@ def start_run(job_id, kind, overrides=None, download_url=None, through=None):
     last = through or ("voice" if kind == "full" else kind)
     steps = [] if kind == "render" else STEPS[STEPS.index(first): STEPS.index(last) + 1]
     if "voice" in steps and "translate" not in steps and not any((u.get("en") or "").strip() for u in job.units):
-        raise HTTPException(400, "This video has no English yet: run step 3, Translate, first.")
+        raise HTTPException(400, "This language has no translation yet: run step 3, Translate, first.")
     if kind == "render" and not any(u.get("tts") for u in job.units):
         raise HTTPException(400, "Nothing voiced yet: run step 4, Dub, first.")
     s = pipeline.for_direction(job, runs.settings_with(overrides))
