@@ -139,6 +139,27 @@ class TranslationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Line 1:.*verified Urdu take after 4 attempts"):
             voice._checked({"id": 1}, 11, {"engine": "higgs", "voice": "clone", "lang": "ur"})
 
+    def test_urdu_check_accepts_observed_mixed_script_transcript(self):
+        # Captured from Ubayy line 4: base Whisper returned Arabic letter forms;
+        # large-v3 independently recovered the expected Urdu sentence (apart from the last word).
+        expected = "نبی صلی اللہ علیہ وسلم نے فرمایا: ہاں۔"
+        heard = "نبیی صلى الله عليه وسلم نفرمیا"
+        self.assertLess(pipeline.words_said(expected, heard), pipeline.FOREIGN_WORDS_MIN)
+        self.assertGreaterEqual(pipeline.words_said(expected, heard, language="ur"),
+                                pipeline.FOREIGN_WORDS_MIN)
+        with tempfile.TemporaryDirectory() as temp:
+            voice = pipeline.Voicer(Job(temp, "ar-ur"), Settings(), log=lambda *args: None)
+            voice.sw.heard_as = Mock(return_value=heard)
+            self.assertTrue(voice.right_language(b"diagnostic audio", "ur", expected))
+            voice.sw.heard_as.return_value = "هذه كلمات عربية مختلفة تماما"
+            self.assertFalse(voice.right_language(b"diagnostic audio", "ur", expected))
+
+    def test_urdu_letter_forms_do_not_erase_distinct_letters(self):
+        self.assertEqual(pipeline.words_said("نبی صلی اللہ", "نبي صلي الله", language="ur"), 1)
+        # Bari yeh and aspirated heh remain distinct: these aren't spelling variants.
+        self.assertLess(pipeline.words_said("پھول بھی تھے", "پہول بہی تہے", language="ur"),
+                        pipeline.FOREIGN_WORDS_MIN)
+
 
 class TrackAndCaptionTests(unittest.TestCase):
     def test_language_switch_preserves_french_and_each_target_outputs(self):

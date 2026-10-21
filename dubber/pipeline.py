@@ -2038,11 +2038,17 @@ def language_words(text):
     return re.findall(r"[^\W\d_]+", text, flags=re.UNICODE)
 
 
-def words_said(expected, heard):
+def words_said(expected, heard, language=""):
     """Share of the expected line's words (3+ letters, accents and quotes ignored) that were heard, matching on the
     first 4 letters so a small Whisper's spelling slips still count."""
     def words(t):
-        return [w for w in language_words(t) if len(w) >= 3]
+        tokens = language_words(t)
+        if language == "ur":
+            # Whisper mixes Arabic and Urdu spellings, especially in religious phrases.
+            # Compare equivalent yeh/heh forms, preserving distinct Urdu letters such as ے and ھ.
+            forms = str.maketrans({"ی": "ي", "ى": "ي", "ہ": "ه"})
+            tokens = [w.translate(forms) for w in tokens]
+        return [w for w in tokens if len(w) >= 3]
     exp, got = words(spoken(expected)), {w[:4] for w in words(heard)}
     if len(exp) < 3:            # too few words to judge (a small Whisper misses a word in three)
         return 1.0
@@ -2266,7 +2272,7 @@ class Voicer:
                 return True
             finally:
                 tmp.unlink(missing_ok=True)
-            matched = words_said(expected, heard)
+            matched = words_said(expected, heard, language=lang)
             if matched < FOREIGN_WORDS_MIN:
                 self.log(f"  {LANGUAGES[lang]['name']} speech check: {matched:.0%} word match "
                          f"({FOREIGN_WORDS_MIN:.0%} required). Heard: {heard[:240] or '[no words recognized]'}")

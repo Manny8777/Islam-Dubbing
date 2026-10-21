@@ -1466,6 +1466,11 @@ async def errors(request, exc):
 
 
 if __name__ == "__main__":
+    # Redirected Windows consoles otherwise use a legacy code page. A diagnostic containing
+    # Urdu/Arabic must not turn a voice-preview request into a UnicodeEncodeError.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     host = os.environ.get("DUB_HOST", "127.0.0.1")
     port = int(os.environ.get("DUB_PORT", "7860"))
     if not os.environ.get("DUB_NO_BROWSER"):
