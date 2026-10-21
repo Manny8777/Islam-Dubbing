@@ -2055,6 +2055,24 @@ def words_said(expected, heard, language=""):
     return sum(w[:4] in got for w in exp) / len(exp)
 
 
+URDU_LETTERS_MIN = 0.6      # Urdu: how closely the letters heard follow the line's letters (0-1)
+_UR_FORMS = str.maketrans({"ی": "ي", "ى": "ي", "ے": "ي", "ہ": "ه", "ۀ": "ه", "ة": "ه", "ھ": "ه", "ک": "ك", "گ": "ك",
+                           "أ": "ا", "إ": "ا", "آ": "ا", "ٰ": "", "ؤ": "و", "ئ": "ي"})
+
+
+def letters_said(expected, heard):
+    """0-1: how closely the letters heard (spaces ignored) follow the line's letters, in order. For Urdu, where the
+    small Whisper runs words together ("کسات" for "کے ساتھ", "مداخل" for "میں داخل"), so a word match fails good
+    takes. Calibrated on 12 Urdu takes (0.72-1.0) against the same lines' Arabic heard as Urdu (0.11-0.50): a take
+    where Higgs repeats its Arabic sample scores low."""
+    import difflib
+    e = "".join(language_words(spoken(expected))).translate(_UR_FORMS)
+    h = "".join(language_words(heard)).translate(_UR_FORMS)
+    if len(e) < 8:              # too short to judge
+        return 1.0
+    return difflib.SequenceMatcher(None, e, h).ratio() if h else 0.0
+
+
 class Voicer:
     """Voices lines with IndexTTS / Chatterbox / Breeze, preparing each speaker's voice sample once.
 
@@ -2272,11 +2290,14 @@ class Voicer:
                 return True
             finally:
                 tmp.unlink(missing_ok=True)
-            matched = words_said(expected, heard, language=lang)
-            if matched < FOREIGN_WORDS_MIN:
-                self.log(f"  {LANGUAGES[lang]['name']} speech check: {matched:.0%} word match "
-                         f"({FOREIGN_WORDS_MIN:.0%} required). Heard: {heard[:240] or '[no words recognized]'}")
-            return matched >= FOREIGN_WORDS_MIN
+            if lang == "ur":
+                matched, need, what = letters_said(expected, heard), URDU_LETTERS_MIN, "letter match"
+            else:
+                matched, need, what = words_said(expected, heard, language=lang), FOREIGN_WORDS_MIN, "word match"
+            if matched < need:
+                self.log(f"  {LANGUAGES[lang]['name']} speech check: {matched:.0%} {what} "
+                         f"({need:.0%} required). Heard: {heard[:240] or '[no words recognized]'}")
+            return matched >= need
         if lang != "ar":
             return self.is_english(wav_bytes)
         tmp = self.job.path("work", "lang_check.wav")

@@ -154,13 +154,95 @@ def caption_image(text, w, h, logo_top=None, center_y=None, scale=1.0, center_x=
     return img.crop(box), box[0], box[1]
 
 
+SHAPED_SIZE = 1.9       # Nastaliq at this many times the Latin size reads about as large (its letters sit small in the em)
+
+
+def shaped_masks(job, texts, w, fs, font, max_w):
+    """White-on-black renders of each text by libass (HarfBuzz shaping), one per text, for scripts Pillow here
+    can't shape (Urdu Nastaliq: Pillow has no raqm). Each text is wrapped by libass at max_w and centred. All texts
+    go in one ffmpeg call: text k is shown at second k of a 1 fps blank video."""
+    import subprocess
+    if not texts:
+        return []
+    d = job.path("work", "shaped_captions")
+    d.mkdir(parents=True, exist_ok=True)
+    for old in d.glob("*"):
+        old.unlink()
+    hgt = round(fs * 9)
+    margin = max(0, round((w - max_w) / 2))
+    esc = lambda t: str(t).replace("\r", "").replace("\n", " ").replace("{", "(").replace("}", ")")
+    ass = ["[Script Info]", "ScriptType: v4.00+", f"PlayResX: {w}", f"PlayResY: {hgt}", "WrapStyle: 0", "",
+           "[V4+ Styles]",
+           "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+           "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+           "MarginR, MarginV, Encoding",
+           # a thin white outline makes the strokes bold-like, as the other languages are bold
+           f"Style: T,{font},{fs},&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H00000000,0,0,0,0,100,100,0,0,1,"
+           f"{max(1, round(fs / 40))},0,5,{margin},{margin},0,1",
+           "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+    for k, t in enumerate(texts):
+        ass.append(f"Dialogue: 0,{_ts(k)},{_ts(k + 0.5)},T,,0,0,0,,{esc(t)}")
+    (d / "shaped.ass").write_text("\n".join(ass), encoding="utf-8-sig")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=black:s={w}x{hgt}:r=1:d={len(texts)}",
+                    "-vf", "ass=shaped.ass", "-frames:v", str(len(texts)), "-start_number", "0", "m_%04d.png"],
+                   cwd=d, check=True, capture_output=True)
+    return [Image.open(d / f"m_{k:04d}.png").convert("L") for k in range(len(texts))]
+
+
+def _ts(t):
+    return f"{int(t // 3600)}:{int(t // 60 % 60):02d}:{t % 60:05.2f}"
+
+
+def caption_from_mask(mask, w, h, fs, logo_top=None, center_y=None, center_x=None):
+    """(image, x, y) for one caption drawn as libass shaped it (mask: white text on black), on the same rounded
+    dark boxes, padding and position as caption_image: one box per text line."""
+    if mask is None or not mask.getbbox():
+        return None
+    m = mask.point(lambda v: 255 if v > 40 else 0)
+    rows = [y for y in range(m.height) if m.crop((0, y, m.width, y + 1)).getbbox()]
+    runs, gap = [], fs * 0.35                     # a line's dots and marks belong to it: small gaps join
+    for y in rows:
+        if runs and y - runs[-1][1] <= gap:
+            runs[-1][1] = y
+        else:
+            runs.append([y, y])
+    pad_x, pad_y = fs * 0.5, fs * 0.28
+    top, bottom = runs[0][0], runs[-1][1]
+    half = (bottom - top) / 2 + pad_y
+    logo_top = h if logo_top is None else logo_top
+    if center_y is None:
+        center_y = min(h * 0.72, logo_top - min(w, h) * 0.015 - half)
+    center_y = min(center_y, logo_top - min(w, h) * 0.015 - half)
+    l, _, r, _ = mask.getbbox()
+    cx = _center_x(center_x, r - l, pad_x, w)
+    dx, dy = round(cx - (l + r) / 2), round(center_y - (top + bottom) / 2)
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    boxes = []
+    for y0, y1 in runs:
+        bl, _, br, _ = m.crop((0, y0, m.width, y1 + 1)).getbbox()
+        boxes.append([bl - pad_x, y0 - pad_y, br + pad_x, y1 + pad_y])
+    for upper, lower in zip(boxes, boxes[1:]):     # line boxes always meet, as the other languages' do: Nastaliq's
+        upper[3] = lower[1] = (upper[3] + lower[1]) / 2 + 1    # tall line spacing would show the video between them
+    for x0, y0, x1, y1 in boxes:
+        d.rounded_rectangle((x0 + dx, y0 + dy, x1 + dx, y1 + dy), radius=fs * 0.3, fill=BOX)
+    text = Image.new("RGBA", mask.size, TEXT[:3] + (0,))
+    text.putalpha(mask)
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    layer.paste(text, (dx, dy))
+    img = Image.alpha_composite(img, layer)
+    box = img.getbbox()
+    return img.crop(box), box[0], box[1]
+
+
 def _center_x(center_x, tw, pad_x, w):
     """Middle of a caption line: the caption box's middle (or the frame's), kept fully inside the frame."""
     cx = w / 2 if center_x is None else center_x
     return min(max(cx, tw / 2 + pad_x + 2), w - tw / 2 - pad_x - 2)
 
 
-def overlays(job, cues, w, h, captions=True, logo=True, center_y=None, scale=1.0, center_x=None, max_w=None):
+def overlays(job, cues, w, h, captions=True, logo=True, center_y=None, scale=1.0, center_x=None, max_w=None,
+             shaped_font=None):
     """Write the PNGs and return [(png path, x, y, start, end or None)]. The logo stays on the whole video."""
     out_dir = job.path("work", "deendub_overlays")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -173,9 +255,15 @@ def overlays(job, cues, w, h, captions=True, logo=True, center_y=None, scale=1.0
         badge.save(p)
         items.append((p, left, top, None, None))
         logo_top = top
+    masks = {}
+    if captions and shaped_font:        # Urdu: libass shapes the letters, the boxes are drawn here
+        fs = round(w * 0.058 * scale * SHAPED_SIZE)
+        texts = [en for _t1, _t2, en, _ar in cues if str(en).strip()]
+        masks = dict(zip(texts, shaped_masks(job, list(dict.fromkeys(texts)), w, fs, shaped_font, max_w or w * 0.84)))
     if captions:
         for i, (t1, t2, en, _ar) in enumerate(cues):
-            cap = caption_image(en, w, h, logo_top, center_y, scale, center_x, max_w)
+            cap = (caption_from_mask(masks.get(en), w, h, round(w * 0.058 * scale), logo_top, center_y, center_x)
+                   if shaped_font else caption_image(en, w, h, logo_top, center_y, scale, center_x, max_w))
             if cap:
                 p = out_dir / f"cue_{i:04d}.png"
                 cap[0].save(p)

@@ -319,15 +319,17 @@ def render(job, s, units, duration, tail):
     if s.subtitle_style == "deendub":
         from .deendub_style import box_text_width
         deen_w = box_text_width(width, cb, s.caption_scale)
-    cues = cues_for(units, s, duration, tail, None if ass_target else width, deen_w)
-    en_srt, ar_srt, ass = write_subs(job, s, cues, width, height, skip_en=deen and not ass_target)
+    cues = cues_for(units, s, duration, tail, None if ass_target and not deen else width, deen_w)
+    en_srt, ar_srt, ass = write_subs(job, s, cues, width, height, skip_en=deen)
     # deendub style: English captions and the logo as PNG overlays (the site's own look); Arabic stays on libass,
     # which shapes Arabic letters. A caption box set on the Output tab places the captions: centred in it, wrapping
     # at its width (Left / Width sliders) and at its height's middle (Top / Height sliders).
     pics = []
     if deen and (burn or s.deendub_logo):
         from . import deendub_style
-        pics = deendub_style.overlays(job, cues, width, height, captions=burn and not ass_target and s.subtitle_languages in ("both", "en"),
+        # Urdu: shaped by libass (Nastaliq), on the same boxes as every other language
+        pics = deendub_style.overlays(job, cues, width, height, captions=burn and s.subtitle_languages in ("both", "en"),
+                                      shaped_font=subtitle_font("ur") if ass_target else None,
                                       logo=s.deendub_logo, center_y=(cb[1] + cb[3] / 2) if cb else None,
                                       scale=s.caption_scale, center_x=(cb[0] + cb[2] / 2) if cb else None,
                                       max_w=deen_w)
