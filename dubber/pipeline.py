@@ -2217,8 +2217,11 @@ class Voicer:
                 wav = self._take(u, seed + 1000 * k, v, text, plain)
             last = wav
             if check_lang and not self.right_language(wav, v.get("lang") or "en", text or self.text_for(u, v)[0]):
-                self.log(f"  line {u['id']}: take {k + 1} came out in the wrong language; voicing it again"
-                         + (" with the usual voice sample" if follows and k + 1 == tries - 1 else ""))
+                action = ("no verified take after all attempts" if k + 1 == tries else
+                          "retrying with the usual voice sample" if follows and k + 1 == tries - 1 else
+                          "trying another take")
+                self.log(f"  line {u['id']}: take {k + 1} did not pass the "
+                         f"{LANGUAGES[v.get('lang') or 'en']['name']} speech check; {action}")
                 continue
             tones = steady_tones(wav)
             if tones:
@@ -2242,7 +2245,8 @@ class Voicer:
             self.log(f"  line {u['id']}: take {k + 1} doesn't sound like the speaker (match {sim:.2f}), voicing it again")
         if best is None:
             if least is None and check_lang and v.get("lang") in ("es", "ur", "pt"):
-                raise RuntimeError(f"The voice did not produce a verified {LANGUAGES[v['lang']]['name']} take. Retry this line.")
+                raise RuntimeError(f"Line {u['id']}: the voice did not produce a verified {LANGUAGES[v['lang']]['name']} "
+                                   f"take after {tries} attempts. Retry this line.")
             self.log(f"  line {u['id']}: no clean take after {tries} tries; check this line")
             return least[1] if least else last
         self.last_sim = best[0]
@@ -2262,7 +2266,11 @@ class Voicer:
                 return True
             finally:
                 tmp.unlink(missing_ok=True)
-            return words_said(expected, heard) >= FOREIGN_WORDS_MIN
+            matched = words_said(expected, heard)
+            if matched < FOREIGN_WORDS_MIN:
+                self.log(f"  {LANGUAGES[lang]['name']} speech check: {matched:.0%} word match "
+                         f"({FOREIGN_WORDS_MIN:.0%} required). Heard: {heard[:240] or '[no words recognized]'}")
+            return matched >= FOREIGN_WORDS_MIN
         if lang != "ar":
             return self.is_english(wav_bytes)
         tmp = self.job.path("work", "lang_check.wav")
@@ -2693,7 +2701,7 @@ def dub(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     synthesize(job, s, log, on_stage)
     on_stage("mix")
     ensure_background(job, s, log)
-    log("Building the English track…")
+    log(f"Building the {LANGUAGES[target_language(direction(job))]['name']} track…")
     units, duration, tail = build_track(job, s)
     on_stage("render")
     log("Writing subtitles and video…")

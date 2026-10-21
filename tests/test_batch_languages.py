@@ -4,6 +4,7 @@ Only the selected server functions are compiled. Pipeline calls are deterministi
 fakes; track switching, preset validation, and run snapshots use the real helpers.
 """
 import ast
+import collections
 import copy
 import datetime
 from functools import wraps
@@ -12,6 +13,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -63,7 +65,7 @@ class BatchLanguagesTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
         source = (Path(__file__).resolve().parents[1] / "server.py").read_text(encoding="utf-8")
-        wanted = {"Cancelled", "Task", "preserve_publishing_output", "selected_directions",
+        wanted = {"Cancelled", "Task", "worker", "preserve_publishing_output", "selected_directions",
                   "start_language_batch", "start_new_job", "save_languages", "create_language_dubs", "rerun_language_dubs"}
         nodes = [node for node in ast.parse(source).body
                  if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted]
@@ -75,7 +77,7 @@ class BatchLanguagesTests(unittest.TestCase):
                                        if isinstance(d, ast.Name) and d.id == "preserve_publishing_output"]
         self.context = {
             "copy": copy, "datetime": datetime, "json": json, "pathlib": __import__("pathlib"),
-            "time": time, "uuid": uuid, "threading": threading, "wraps": wraps,
+            "time": time, "uuid": uuid, "threading": threading, "wraps": wraps, "traceback": traceback,
             "HTTPException": HttpError, "Settings": Settings, "runs": runs, "tracks": tracks,
             "deendub": deendub, "STEPS": ["transcribe", "proofread", "translate", "voice"],
             "languages": languages, "Body": lambda *a: None, "get_job": lambda _id: self.job,
@@ -115,6 +117,23 @@ class BatchLanguagesTests(unittest.TestCase):
         task.state = "running"
         callback(task)
         return task
+
+    def execute_worker(self):
+        """Run the real worker's completion/error handling without a thread."""
+        class QueueDrained(BaseException):
+            pass
+        class StopAfterOne:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+            def wait(self):
+                raise QueueDrained()
+        self.context.update(queue=collections.deque([self.queued[-1]]),
+                            queue_cv=StopAfterOne(), gpu=threading.Lock())
+        with self.assertRaises(QueueDrained):
+            self.context["worker"]()
+        return self.queued[-1][0]
 
     def for_direction(self, job, settings, validate_voices=True):
         value = copy.deepcopy(settings)
@@ -321,6 +340,52 @@ class BatchLanguagesTests(unittest.TestCase):
         statuses = {r["direction"]: r["status"] for r in self.job.data["runs"]}
         self.assertEqual(statuses, {"ar-en": "done", "ar-fr": "error", "ar-pt": "done"})
         self.assertEqual(self.job.data["direction"], "ar-en")
+
+    def test_partial_batch_keeps_last_successful_render_done_in_worker_status(self):
+        self.prepared()
+        def translate(job, settings, log, on_stage):
+            on_stage("translate", .1)
+            self.translate(job, settings, log, on_stage)
+        def dub(job, settings, log, on_stage):
+            on_stage("tts", .1)
+            if job.data["direction"] == "ar-ur":
+                raise RuntimeError("The voice did not produce a verified Urdu take.")
+            on_stage("mix")
+            on_stage("render")
+            self.dub(job, settings, log, on_stage)
+        self.context["pipeline"].translate_step = translate
+        self.context["pipeline"].dub = dub
+        self.start(["ar-es", "ar-ur", "ar-pt"])
+        task = self.execute_worker()
+        self.assertEqual(task.state, "error")
+        self.assertIn("2 of 3 languages finished. Urdu:", task.error)
+        stages = {stage["key"]: stage for stage in task.view()["stages"]}
+        for direction in ("ar-es", "ar-pt"):
+            for key in ("translate", "tts", "mix", "render"):
+                self.assertEqual(stages[f"{direction}:{key}"]["status"], "done")
+                self.assertEqual(stages[f"{direction}:{key}"]["frac"], 1.0)
+                self.assertIsNotNone(stages[f"{direction}:{key}"]["ended"])
+        self.assertEqual(stages["ar-ur:tts"]["status"], "error")
+        self.assertEqual(stages["ar-ur:mix"]["status"], "skipped")
+        self.assertEqual(stages["ar-ur:render"]["status"], "skipped")
+        self.assertFalse(any(stage["status"] in ("running", "pending") for stage in stages.values()))
+        statuses = {r["direction"]: r["status"] for r in self.job.data["runs"]}
+        self.assertEqual(statuses, {"ar-es": "done", "ar-ur": "error", "ar-pt": "done"})
+
+    def test_render_only_partial_batch_keeps_completed_last_language_done(self):
+        self.finished_tracks()
+        def render(job, settings, units, duration, tail):
+            if job.data["direction"] == "ar-en":
+                raise RuntimeError("Mock video render failure")
+            return self.render(job, settings, units, duration, tail)
+        self.context["render"].render = render
+        self.start(["ar-en", "ar-fr"], kind="render")
+        task = self.execute_worker()
+        self.assertEqual(task.state, "error")
+        self.assertIn("1 of 2 languages finished", task.error)
+        statuses = {stage["key"]: stage["status"] for stage in task.stages}
+        self.assertEqual(statuses, {"ar-en:mix": "done", "ar-en:render": "error",
+                                    "ar-fr:mix": "done", "ar-fr:render": "done"})
 
     def test_cancellation_stops_remaining_languages(self):
         self.prepared()

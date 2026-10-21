@@ -1257,6 +1257,15 @@ def start_language_batch(job_id, languages, overrides=None, kind="create", throu
                     record = runs.get_run(j, rid)
                     record.update(status="done", finished=runs._now())
                     runs.snapshot(j, record)
+                    # The next stage normally closes the current one, but this
+                    # language may be last in a partially failed batch. Finish
+                    # its stages now so the batch summary cannot mark its saved
+                    # render as the error that happened in another language.
+                    finished_at = time.time()
+                    for st in t.stages:
+                        if st["key"].startswith(f"{d}:") and st["status"] in ("pending", "running"):
+                            st.update(status="done", frac=1.0, ended=st["ended"] or finished_at,
+                                      started=st["started"] or finished_at)
                     completed.append(d)
                     t.say(f"{pipeline.DIRECTIONS[d][1]} saved as run #{rid}.")
                 except BaseException as e:

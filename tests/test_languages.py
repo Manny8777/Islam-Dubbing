@@ -136,7 +136,7 @@ class TranslationTests(unittest.TestCase):
         voice.right_language = Mock(return_value=False)
         voice.text_for = lambda u, v: ("اللہ کے ذکر سے سکون ملتا ہے", "")
         voice.log = lambda *args: None
-        with self.assertRaisesRegex(RuntimeError, "verified Urdu"):
+        with self.assertRaisesRegex(RuntimeError, "Line 1:.*verified Urdu take after 4 attempts"):
             voice._checked({"id": 1}, 11, {"engine": "higgs", "voice": "clone", "lang": "ur"})
 
 
