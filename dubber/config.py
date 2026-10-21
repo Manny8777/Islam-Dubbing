@@ -61,7 +61,7 @@ class Settings:
     moss_dir: str = "F:/tts-engines/moss-audio"     # MOSS-Audio: code/, MOSS-Audio-4B-Instruct/ and its .venv
     smart_blocks: bool = True                       # the proofread step groups the pauses into sentence blocks
     min_pause_split: float = 0.6                    # a pause this long ends a line
-    guess_speakers: bool = True                     # LLM splits questioner (S2) from scholar (S1) by the text
+    guess_speakers: bool = True                     # tell speakers apart by voice (S1 speaks most), text guess as fallback
     auto_fix: bool = True                           # the model settles disagreements itself (Arabic and English)
     keep_dhikr: bool = True                         # translate step: dhikr / tasbeeh stay in the speaker's own Arabic voice
     tashkeel: bool = True                           # proofread step: add diacritics (tashkeel) to the Arabic

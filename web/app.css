@@ -404,3 +404,7 @@ details.edit textarea { width: 100%; margin-top: 6px; }
   .app { grid-template-columns: minmax(0, 1fr); }
   header.top .pills { min-width: 0; overflow: hidden; }
 }
+
+/* Output side menu: every step's options, for a whole re-run */
+.rp-stepgrp { border-top: 1px solid var(--line, #2a313c); padding-top: 8px; margin-top: 8px; }
+.rp-steph { font-weight: 700; font-size: 13px; margin-bottom: 4px; }

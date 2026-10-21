@@ -391,20 +391,21 @@ async function loadRunOptions(force) {
   return state.runOpts;
 }
 function runCfg() {
-  const j = state.job; state.runCfgs = state.runCfgs || {};
+  // One set of choices for every video: the last ones saved anywhere (an older video opens with today's settings,
+  // ready to re-run). Changing them on any video changes them for all, and they're saved as the new default.
+  const j = state.job;
   if (!state.runOpts) return { ...(j.panel_config || {}) };   // defaults not loaded yet: don't cache a half-empty panel
-  if (!state.runCfgs[j.id] || !state.runCfgs[j.id].voices) {
-    // Last choices made for this job, else the last choices made anywhere, else the active run's, else defaults.
+  if (!state.panelCfg || !state.panelCfg.voices) {
     const active = j.runs?.find(r => r.id === j.active_run);
     const base = state.runOpts?.defaults || {};
-    const saved = j.panel_config || state.runOpts?.last_panel || active?.config || {};
-    state.runCfgs[j.id] = JSON.parse(JSON.stringify({ ...base, ...saved }));
+    const saved = state.runOpts?.last_panel || j.panel_config || active?.config || {};
+    state.panelCfg = JSON.parse(JSON.stringify({ ...base, ...saved }));
   }
-  return state.runCfgs[j.id];
+  return state.panelCfg;
 }
 let panelSaveTimer = null;
 function savePanel() {
-  const id = state.jobId, cfg = state.runCfgs?.[id]; if (!id || !cfg) return;
+  const id = state.jobId, cfg = state.panelCfg; if (!id || !cfg) return;
   clearTimeout(panelSaveTimer);
   panelSaveTimer = setTimeout(() => {
     api(`/api/jobs/${enc(id)}/panel`, { method: "PUT", json: { config: cfg } })
@@ -413,10 +414,10 @@ function savePanel() {
       .catch(e => toast("Couldn't save the panel: " + e.message, true));
   }, 400);
 }
-async function startRun(kind, through) {
+async function startRun(kind, through, extra) {
   await flushEdits();
   await loadRunOptions();
-  const cfg = runCfg();
+  const cfg = extra ? { ...runCfg(), ...extra } : runCfg();     // extra: for this run only, not saved
   const t = await act(() => api(`/api/jobs/${enc(state.jobId)}/runs`, { method: "POST", json: { kind, config: cfg, through: through || null } }));
   if (t) { state.job.task = t; state.logOpen = false; await openJob(state.jobId, false); schedulePoll(); loadJobs(); }
 }
@@ -433,7 +434,8 @@ async function renderRunPanel() {
   const speakers = Object.keys(c.voices || {});
   const mainModels = llms.filter(m => m === c.llm_model || /^(gemini-(pro|flash)-latest|claude-(sonnet|opus|haiku)-5-5)$/.test(m) || (!m.startsWith("gemini") && /aya|gemma|llama|qwen|command-r|swift/i.test(m)));
   const shownModels = state.allModels ? llms : mainModels;
-  const step = STEP_KEYS.includes(state.tab) ? state.tab : (j.units.length ? "output" : "transcribe");
+  // a video not started yet shows every step's options, to confirm before Start all
+  const step = !j.units.length ? "all" : STEP_KEYS.includes(state.tab) ? state.tab : "output";
   const si = STEP_KEYS.indexOf(step);
   const runBtn = (k, label, hint, primary, through) => `<button class="btn ${primary ? "primary" : ""}" data-run="${k}" ${through ? `data-through="${through}"` : ""} ${running || (!j.units.length && !["full", "transcribe"].includes(k)) ? "disabled" : ""} title="${esc(hint)}">${label}<span>${esc(hint)}</span></button>`;
   const modelSel = (key, cur, extra = "") => `<select data-c="${key}">${extra}${(state.allModels ? llms : mainModels).concat(cur && !mainModels.includes(cur) && !state.allModels ? [cur] : []).map(m => opt(m, m, cur)).join("")}</select>`;
@@ -494,12 +496,16 @@ async function renderRunPanel() {
         <label title="0 = as loud as in the original">Background dB<input type="number" min="-30" max="6" step="1" data-c="background_db" value="${c.background_db ?? 0}"></label></div></div>`,
   };
   const names = { transcribe: "Transcribe", proofread: "Proofread", translate: "Translate", voice: "Dub" };
-  const go = step === "output" ? `<div class="rp-go">${runBtn("render", "⟳ Re-render", "Keeps the voices; new subtitles and audio mix (options on the left)")}</div>`
+  const go = step === "all" ? `<div class="rp-go">${runBtn("full", "▶ Start all", "Transcribe, proofread, translate and dub with the choices above, in one go", true)}
+      ${runBtn("transcribe", "▶ Step 1 only", "Transcribe, then stop so you can check it")}</div>`
+    : step === "output" ? `<div class="rp-go">${runBtn("full", "▶ Re-run", "The whole thing again with the choices above: transcribe, proofread, translate, dub and the video. Earlier runs stay in the history.", true)}
+      ${runBtn("voice", "▶ Rerun no Recitation", "Dubs the recitation and dhikr in English too, for this video only (your settings stay as they are). Lines already voiced are reused, so only the recitation is voiced; then the finished video.")}
+      ${runBtn("render", "⟳ Re-render", "Keeps the voices; new subtitles and audio mix (options on the left)")}</div>`
     : `<div class="rp-go">${!j.units.length ? runBtn("full", "▶ Run all 4 steps", "Transcribe, proofread, translate and dub in one go", true) : ""}
       ${runBtn(step, `▶ Run step ${si + 1}: ${names[step]}`, step === "voice" ? "Voices, mix and the finished video" : "Then stop so you can check it", !!j.units.length || step === "transcribe")}
       ${step !== "voice" && j.units.length ? runBtn(step, `⏩ Step ${si + 1} and the rest`, "Runs every step after it too, through the finished video", false, "voice") : ""}</div>`;
-  el.innerHTML = `<div class="rp-head"><h3>${step === "output" ? "Output" : `Step ${si + 1} · ${names[step]}`}</h3><span class="muted">${step === "output" ? "The finished video and downloads." : "Settings for this step only."}</span></div>
-    ${sections[step] || ""}
+  el.innerHTML = `<div class="rp-head"><h3>${step === "all" ? "Before you start" : step === "output" ? "Output" : `Step ${si + 1} · ${names[step]}`}</h3><span class="muted">${step === "all" ? "Every step's settings for this video. Check them, then press Start all." : step === "output" ? "The finished video and downloads." : "Settings for this step only."}</span></div>
+    ${step === "output" || step === "all" ? STEP_KEYS.map((k, i) => `<div class="rp-stepgrp"><div class="rp-steph">Step ${i + 1} · ${names[k]}</div>${sections[k] || ""}</div>`).join("") : sections[step] || ""}
     ${go}
     <details class="rp-hist" ${state.rpHist ? "open" : ""}><summary>History <span class="faint">${j.runs?.length || 0} run(s)</span></summary>
       ${j.runs?.length > 1 ? `<button class="btn sm" id="cmpBtn" title="Tick two runs, then compare them side by side">⇆ Compare ticked</button>` : ""}
@@ -512,6 +518,7 @@ async function renderRunPanel() {
     inp.addEventListener(inp.type === "range" ? "input" : "change", () => {
       c[k] = inp.type === "checkbox" ? inp.checked : k === "temperature" && inp.value === "" ? null : inp.type === "number" || inp.type === "range" ? +inp.value : inp.value;
       const out = inp.parentElement.querySelector("output"); if (out) out.textContent = inp.value + " dB";
+      $$(`[data-c="${k}"]`, el).forEach(o => { if (o !== inp) { if (o.type === "checkbox") o.checked = inp.checked; else o.value = inp.value; } });   // the same choice shown twice
       savePanel();
     });
   });
@@ -546,7 +553,8 @@ async function renderRunPanel() {
       savePanel();
     };
   });
-  $$("[data-run]", el).forEach(b => b.onclick = () => startRun(b.dataset.run, b.dataset.through));
+  $$("[data-run]", el).forEach(b => b.onclick = () => step === "output" && b.dataset.run === "voice"
+    ? startRun("voice", null, { keep_dhikr: false }) : startRun(b.dataset.run, b.dataset.through));
   $$(".rc", el).forEach(card => {
     const rid = +card.dataset.rid, r = j.runs.find(x => x.id === rid);
     const play = $(".rc-play", card); if (play) play.onclick = () => {
@@ -555,7 +563,7 @@ async function renderRunPanel() {
     };
     const use = $(".rc-use", card); if (use) use.onclick = async () => {
       const nj = await act(() => api(`/api/jobs/${enc(j.id)}/runs/${rid}/activate`, { method: "POST" }));
-      if (nj) { state.job = nj; state.runCfgs[j.id] = JSON.parse(JSON.stringify(r.config)); savePanel(); toast(`Now on run #${rid}: its lines, video and settings.`); renderJob(); }
+      if (nj) { state.job = nj; toast(`Now on run #${rid}: its lines and video. Your settings stay as they are.`); renderJob(); }
     };
     const star = $(".rc-star", card); if (star) star.onclick = async () => {
       const nj = await act(() => api(`/api/jobs/${enc(j.id)}/runs/${rid}`, { method: "PATCH", json: { star: !r.star } }));
@@ -567,7 +575,7 @@ async function renderRunPanel() {
       if (nj) { state.job = nj; renderRunPanel(); }
     };
     const cfgBtn = $(".rc-load", card); if (cfgBtn) cfgBtn.onclick = () => {
-      state.runCfgs[j.id] = JSON.parse(JSON.stringify(r.config)); savePanel(); toast(`Loaded run #${rid}'s settings into the panel.`); renderRunPanel();
+      state.panelCfg = JSON.parse(JSON.stringify(r.config)); savePanel(); toast(`Loaded run #${rid}'s settings into the panel.`); renderRunPanel();
     };
   });
   const cmp = $("#cmpBtn"); if (cmp) cmp.onclick = () => {

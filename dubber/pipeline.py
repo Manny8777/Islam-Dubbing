@@ -249,7 +249,10 @@ def transcribe(job: Job, s: Settings, log=print, on_stage=_noop_stage):
         on_stage("speakers")
     labels = None
     if s.guess_speakers:
-        labels = voice_speakers(job, pieces, s, log)
+        found = voice_speakers(job, pieces, s, log)
+        if found is not None:
+            labels, turns = found
+            pieces, labels = split_at_turns(job, pieces, labels, turns, s, log)
         if labels is None:             # no voice fingerprints (engine missing): who speaks, judged from the text
             labels = guess_speakers(pieces, s, log)
     for i, p in enumerate(pieces):
@@ -329,71 +332,214 @@ def gpu_for_llm(s: Settings, model, log=print):
     engines.unload_sidecars()
 
 
-SAME_VOICE = 0.80          # pieces at least this alike (average) are one group
-NEW_SPEAKER_BELOW = 0.75   # a group is a new speaker only if no bigger one is this alike
-MIN_SPEAKER_S = 3.0        # ... and it has at least this much speech
+VOICE_WIN_S = 1.5          # voice fingerprints over windows this long ...
+VOICE_HOP_S = 0.5          # ... every this many seconds
+SPLIT_GAP = 0.09           # a group splits in two when each half is this much more alike inside than across
+MIN_SPEAKER_S = 4.0        # ... and each half has at least this much speech
+MAX_SPEAKERS = 4
+MIN_TURN_WINDOWS = 2       # a turn inside a piece needs this many windows (about 2 s) of the other voice
+MIN_TURN_S = 0.7           # ... and each part at least this long
+TURN_SNAP_S = 0.4          # the cut moves to the quietest moment this close to the turn
+
+
+def _two_means(X, c):
+    lab = np.zeros(len(X), int)
+    for _ in range(25):
+        lab = (X @ c[1] > X @ c[0]).astype(int)
+        if lab.min() == lab.max():
+            break
+        c = [X[lab == m].mean(0) for m in (0, 1)]
+        c = [x / (np.linalg.norm(x) + 1e-9) for x in c]
+    return lab
+
+
+def _best_split(X, min_n):
+    """The two-way split of unit vectors whose halves differ most: (gap, labels) or (None, None). Tries 2-means from
+    the two least alike windows and from each of the 25 least typical ones, so a short second voice (a questioner's
+    10 seconds against a sheikh's two minutes) is found too. gap = how much more alike each half is inside than
+    across (the smaller of the two)."""
+    S = X @ X.T
+    mu = X.mean(0) / (np.linalg.norm(X.mean(0)) + 1e-9)
+    i, j = np.unravel_index(np.argmin(S), S.shape)
+    best = (None, None)
+    for c in [[X[i], X[j]]] + [[mu, X[k]] for k in np.argsort(S.mean(1))[:25]]:
+        sub = _smooth_labels(_two_means(X, c))
+        if min((sub == 0).sum(), (sub == 1).sum()) < min_n:
+            continue
+        A, B = X[sub == 0], X[sub == 1]
+        gap = float(min((A @ A.T).mean(), (B @ B.T).mean()) - (A @ B.T).mean())
+        if best[0] is None or gap > best[0]:
+            best = (gap, sub)
+    return best
+
+
+def _smooth_labels(lab, k=2):
+    """Each window takes the most common label among its 2k+1 neighbours in time: one stray window isn't a turn."""
+    out = lab.copy()
+    for t in range(len(lab)):
+        v, n = np.unique(lab[max(0, t - k):t + k + 1], return_counts=True)
+        out[t] = v[np.argmax(n)]
+    return out
+
+
+def voice_groups(X):
+    """Speaker label per window (time order). Starts as one speaker and splits a group in two while its halves are
+    clearly different voices: SPLIT_GAP more alike inside than across, MIN_SPEAKER_S each. On 20 videos a single
+    speaker's own variety (tone, shouting, recitation, music under the voice) gave gaps up to 0.055 (one 0.089);
+    two people 0.105-0.245."""
+    lab, settled = np.zeros(len(X), int), set()
+    while lab.max() + 1 < MAX_SPEAKERS:
+        best = None
+        for g in range(lab.max() + 1):
+            if g in settled:
+                continue
+            idx = np.where(lab == g)[0]
+            min_n = int(MIN_SPEAKER_S / VOICE_HOP_S)
+            gap, sub = _best_split(X[idx], min_n) if len(idx) >= 2 * min_n else (None, None)
+            if gap is None or gap < SPLIT_GAP:
+                settled.add(g)
+            elif best is None or gap > best[0]:
+                best = (gap, g, idx[sub == 1])
+        if not best:
+            break
+        lab[best[2]] = lab.max() + 1
+        settled.discard(best[1])
+    return _smooth_labels(lab)
 
 
 def voice_speakers(job: Job, pieces, s: Settings, log=print):
     """Who speaks each piece, from the voice itself: voice fingerprints (Resemble VoiceEncoder, on the Chatterbox
-    engine's CPU) grouped by similarity. A group becomes its own speaker only if it is clearly unlike every bigger
-    one (similarity under NEW_SPEAKER_BELOW) and has MIN_SPEAKER_S of speech; others join the closest voice. Pieces
-    too short for a fingerprint take their neighbour's speaker. S1 speaks most. Returns None if it can't run.
-    Calibrated on 10 videos: single speakers stay one speaker; job 20261020-213424 splits into a man (the uncle) and
-    a woman (narrator and both children), where the text-based guess gave the narration to the man."""
+    engine's CPU) over short windows every VOICE_HOP_S, grouped by voice_groups. Short windows catch a quick
+    question and answer inside one piece, which a fingerprint of the whole piece blurs into one voice (job
+    20261020-232523: host and guest, whole-piece fingerprints 0.85 alike). Each piece takes its windows' most common
+    speaker; pieces too short for a window take their neighbour's. S1 speaks most. Returns None if it can't run.
+    Checked on 20 videos: every single speaker stays one; 213424 (uncle / woman) and 232523 (host / guest) split."""
     import requests
     from . import engines
+    wins, owner = [], []
+    for i, p in enumerate(pieces):
+        t, end = p["start"], p["end"]
+        if end - t < VOICE_WIN_S:
+            if end - t >= 0.8:
+                wins.append([t, end])
+                owner.append(i)
+            continue
+        while t + VOICE_WIN_S <= end + 0.01:
+            wins.append([round(t, 2), round(t + VOICE_WIN_S, 2)])
+            owner.append(i)
+            t += VOICE_HOP_S
     try:
         url = engines.ensure_sidecar("chatterbox", s)
         with open(job.path("work", "audio16k.wav"), "rb") as f:
-            r = requests.post(f"{url}/embed-segments", files={"audio": f}, timeout=900,
-                              data={"segments": json.dumps([[p["start"], p["end"]] for p in pieces])})
+            r = requests.post(f"{url}/embed-segments", files={"audio": f}, timeout=1800,
+                              data={"segments": json.dumps(wins)})
         r.raise_for_status()
         embs = r.json()["embeddings"]
     except Exception as e:  # noqa: BLE001
         log(f"  voice-based speaker detection unavailable ({str(e)[:100]})")
         return None
-    idx = [i for i, e in enumerate(embs) if e]
-    if not idx:
-        return ["S1"] * len(pieces)
-    X = np.array([embs[i] for i in idx], dtype=np.float32)
-    dur = np.array([pieces[i]["end"] - pieces[i]["start"] for i in idx])
-    S = X @ X.T
-    groups = [[k] for k in range(len(idx))]
-    while len(groups) > 1:                             # average-linkage grouping
-        best, pair = -2.0, None
-        for a in range(len(groups)):
-            for b in range(a + 1, len(groups)):
-                sim = S[np.ix_(groups[a], groups[b])].mean()
-                if sim > best:
-                    best, pair = sim, (a, b)
-        if best < SAME_VOICE:
-            break
-        groups[pair[0]] += groups.pop(pair[1])
-    groups.sort(key=lambda g: -dur[g].sum())
-    cent = [X[g].mean(0) / (np.linalg.norm(X[g].mean(0)) + 1e-9) for g in groups]
-    voices, of = [], {}
-    for k, g in enumerate(groups):                     # biggest first: a new voice only when clearly different
-        sims = [float(cent[k] @ cent[voices[v][0]]) for v in range(len(voices))]
-        if voices and (max(sims) >= NEW_SPEAKER_BELOW or dur[g].sum() < MIN_SPEAKER_S):
-            v = int(np.argmax(sims))
-            voices[v].append(k)
-        else:
-            v = len(voices)
-            voices.append([k])
-        for m in g:
-            of[idx[m]] = v
-    talk = [sum(dur[m] for k in ks for m in groups[k]) for ks in voices]
-    order = {v: n for n, v in enumerate(sorted(range(len(voices)), key=lambda v: -talk[v]))}
+    keep = [k for k, e in enumerate(embs) if e]
+    if not keep:
+        return ["S1"] * len(pieces), {}
+    lab = voice_groups(np.array([embs[k] for k in keep], dtype=np.float32))
+    n = int(lab.max()) + 1
+    talk = np.bincount(lab, minlength=n) * VOICE_HOP_S
+    order = {v: r for r, v in enumerate(np.argsort(-talk))}
+    votes = {}
+    for k, v in zip(keep, lab):
+        votes.setdefault(owner[k], []).append(order[int(v)])
     labels, last = [], None
     for i in range(len(pieces)):
-        if i in of:
-            last = f"S{order[of[i]] + 1}"
+        if i in votes:
+            last = f"S{max(set(votes[i]), key=votes[i].count) + 1}"
         labels.append(last)
     first = next((x for x in labels if x), "S1")
     labels = [x or first for x in labels]
-    log(f"  speakers by voice: {len(voices)} ({', '.join(f'S{order[v] + 1} {talk[v]:.0f}s' for v in sorted(range(len(voices)), key=lambda v: order[v]))})")
-    return labels
+    turns = {}                  # piece -> [(time, speaker from then on)] where the voice changes inside it
+    if n > 1:
+        by_piece = {}
+        for k, v in zip(keep, lab):
+            by_piece.setdefault(owner[k], []).append((wins[k][0], f"S{order[int(v)] + 1}"))
+        for i, ws in by_piece.items():
+            runs = []                                   # [first window start, last window start, speaker, count]
+            for t, sp in ws:
+                if runs and runs[-1][2] == sp:
+                    runs[-1][1], runs[-1][3] = t, runs[-1][3] + 1
+                else:
+                    runs.append([t, t, sp, 1])
+            runs = [r for r in runs if r[3] >= MIN_TURN_WINDOWS]
+            merged = []
+            for r in runs:
+                if merged and merged[-1][2] == r[2]:
+                    merged[-1][1] = r[1]
+                else:
+                    merged.append(r)
+            if len(merged) > 1:
+                turns[i] = [(round((a[1] + VOICE_WIN_S + b[0]) / 2, 2), b[2]) for a, b in zip(merged, merged[1:])]
+                labels[i] = merged[0][2]
+    log(f"  speakers by voice: {n} (" + ", ".join(f"S{order[v] + 1} {talk[v]:.0f}s" for v in np.argsort(-talk)) + ")")
+    return labels, turns
+
+
+def split_at_turns(job: Job, pieces, labels, turns, s: Settings, log=print):
+    """Cut pieces where the voice changes inside them (a quick question and its answer with no pause between), at
+    the quietest moment near the turn, and transcribe each part again so every piece has one speaker. Without this
+    the question is dubbed in the answerer's voice (job 20261020-232523)."""
+    if not turns:
+        return pieces, labels
+    y, sr = sf.read(job.path("work", "audio16k.wav"), dtype="float32")
+    if y.ndim > 1:
+        y = y.mean(axis=1)
+    hop = int(0.02 * sr)
+
+    def quietest(t):
+        a, b = int((t - TURN_SNAP_S) * sr), int((t + TURN_SNAP_S) * sr)
+        seg = y[max(0, a):max(0, b)]
+        if len(seg) < 3 * hop:
+            return t
+        e = np.convolve(seg ** 2, np.ones(hop) / hop, mode="valid")
+        return max(0, a) / sr + int(np.argmin(e)) / sr
+
+    sw = SpeechWorker(s.speech_url)
+    out_p, out_l, cuts = [], [], 0
+    for i, p in enumerate(pieces):
+        if i not in turns:
+            out_p.append(p)
+            out_l.append(labels[i])
+            continue
+        bounds, who = [p["start"]], [labels[i]]
+        for t, sp in turns[i]:
+            t = quietest(t)
+            if t - bounds[-1] >= MIN_TURN_S and p["end"] - t >= MIN_TURN_S:
+                bounds.append(t)
+                who.append(sp)
+        bounds.append(p["end"])
+        parts = []
+        for k in range(len(who)):
+            clip = job.path("work", f"turn_{i}_{k}.wav")
+            sf.write(clip, y[int(bounds[k] * sr):int(bounds[k + 1] * sr)], sr)
+            try:
+                r = sw.transcribe(clip, s.source_language, s.beam_size, False, prompt=s.initial_prompt, model=s.whisper_model)
+                text = " ".join(x["text"].strip() for x in r.get("segments") or []).strip()
+            except Exception as e:  # noqa: BLE001 - keep the piece whole
+                log(f"  couldn't transcribe a turn inside {p['start']:.1f}s ({str(e)[:80]})")
+                parts = None
+                break
+            finally:
+                clip.unlink(missing_ok=True)
+            parts.append({"start": round(bounds[k], 3), "end": round(bounds[k + 1], 3), "text": text, "words": []})
+        if not parts or len(parts) < 2 or not all(x["text"] for x in parts):
+            out_p.append(p)
+            out_l.append(labels[i])
+            continue
+        cuts += len(parts) - 1
+        out_p += parts
+        out_l += who
+    for k, p in enumerate(out_p):
+        p["id"] = k
+    if cuts:
+        log(f"  cut {cuts} piece(s) where the speaker changes mid-piece")
+    return out_p, out_l
 
 
 def guess_speakers(segments, s: Settings, log=print):
@@ -938,7 +1084,7 @@ def proofread(job: Job, s: Settings, log=print, on_stage=_noop_stage):
                             u = by_id.get(int(o.get("id", -1)))
                         except (TypeError, ValueError):
                             continue
-                        ar = str(o.get("ar") or "").strip()
+                        ar = re.sub(r"^\s*\[S\d+\]\s*", "", str(o.get("ar") or "")).strip()   # the speaker tag sent with the line
                         if u and ar:
                             u["ar"], u["ar_proofed"], u["_got"] = ar, ar, True
             for u in batch:
@@ -2116,7 +2262,7 @@ def synthesize(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     vo = Voicer(job, s, log)
     # Lines with no words at all (only "♫" for music or a reciter, which the recogniser writes instead of speech)
     # are not voiced. A video with nothing else has nothing to dub.
-    todo = [u for u in job.units if spoken(u["en"]) and re.search(r"[^\W\d_]", u.get("ar") or "")]
+    todo = [u for u in job.units if spoken(u["en"]) and re.search(r"[^\W\d_]", re.sub(r"\[S\d+\]", "", u.get("ar") or ""))]
     if not todo:
         raise RuntimeError("Nothing to dub: the transcript has no speech, only music or recitation (♫).")
     for k, u in enumerate(todo):
