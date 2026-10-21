@@ -5,11 +5,12 @@ runs/<n>/ (units.json + output/…), so the user can flip between runs and compa
 """
 import copy
 import datetime
+import hashlib
 import json
 import shutil
 
 from .config import Settings, normalize_voices
-from .languages import DIRECTIONS
+from .languages import DIRECTIONS, validate_shared_voices
 
 # Settings a run can override (shown in the run panel).
 RUN_FIELDS = ["clean_audio", "clean_background_db", "whisper_model", "beam_size", "vad_filter", "asr_second_pass", "guess_speakers", "stop_at", "pause_ms", "smart_blocks", "tone_from_audio",
@@ -25,6 +26,10 @@ KINDS = {
     "render": "Re-render",
     "original": "Original",
 }
+
+# Retained on Settings and old run records for historical inspection, but the
+# project's speaker choices now supply the engine for every selected language.
+LEGACY_LANGUAGE_ENGINES = {f"{code}_voice_engine" for code in ("ar", "fr", "es", "ur", "pt")}
 
 
 def settings_with(overrides):
@@ -47,6 +52,34 @@ def config_of(s: Settings):
     return {k: copy.deepcopy(getattr(s, k)) for k in RUN_FIELDS}
 
 
+def project_config_of(s: Settings):
+    """A target-independent snapshot, safe to reuse for every language in a batch."""
+    config = {k: v for k, v in config_of(s).items() if k not in LEGACY_LANGUAGE_ENGINES}
+    for voice in config["voices"].values():
+        voice.pop("lang", None)
+    return config
+
+
+def project_settings(job, overrides=None, directions=None):
+    """Defaults → this project's preset → current edits, never an active language's run."""
+    config = copy.deepcopy(job.data.get("panel_config") or {})
+    config.update(copy.deepcopy(overrides or {}))
+    settings = settings_with(config)
+    for voice in settings.voices.values():
+        voice.pop("lang", None)
+    if directions is not None:
+        validate_shared_voices(settings.voices, directions)
+    return settings
+
+
+def set_project_config(job, overrides=None, directions=None):
+    """Persist one complete project preset; track switching leaves it untouched."""
+    config = project_config_of(project_settings(job, overrides, directions))
+    job.data["panel_config"] = copy.deepcopy(config)
+    job.save()
+    return config
+
+
 def label_of(kind, cfg):
     v = cfg.get("voices") or {}
     voices = "/".join(f"{x.get('voice') or x.get('engine')}" for x in v.values())
@@ -65,7 +98,7 @@ def runs(job):
 def new_run(job, kind, cfg):
     rs = runs(job)
     rid = max([r["id"] for r in rs] or [0]) + 1
-    r = {"id": rid, "kind": kind, "kind_label": KINDS.get(kind, kind), "config": cfg, "label": label_of(kind, cfg),
+    r = {"id": rid, "kind": kind, "kind_label": KINDS.get(kind, kind), "config": copy.deepcopy(cfg), "label": label_of(kind, cfg),
          "created": _now(), "status": "queued", "outputs": [], "note": "", "star": False, "based_on": job.data.get("active_run"),
          "direction": job.data.get("direction", "ar-en")}
     rs.append(r)
@@ -126,6 +159,72 @@ def ensure_base(job, s: Settings):
     r["note"] = "Settings are approximate: this dub was made before run history existed."
     snapshot(job, r)
     return r
+
+
+def ensure_working_archive(job, s: Settings):
+    """Preserve this language's working output before regeneration, even when other tracks have history.
+
+    Call before replacing its units or regenerating shared source material. A saved
+    run counts only when all current files are still present with identical bytes
+    and that run has its own saved lines. Existing files are never moved or changed.
+    """
+    base = job.dir.resolve()
+
+    def local_file(relative):
+        path = (base / relative).resolve()
+        if base not in path.parents:
+            raise ValueError("An output file is outside this project's folder.")
+        return path if path.is_file() else None
+
+    current = [p for rel in job.data.get("outputs", []) if (p := local_file(rel)) is not None]
+    if not current:
+        return None
+    hashes = {}
+
+    def digest(path):
+        if path not in hashes:
+            value = hashlib.sha256()
+            with path.open("rb") as source:
+                while chunk := source.read(1024 * 1024):
+                    value.update(chunk)
+            hashes[path] = value.digest()
+        return hashes[path]
+
+    direction = job.data.get("direction") or "ar-en"
+    for previous in reversed(runs(job)):
+        if previous.get("status") != "done" or previous.get("direction") != direction:
+            continue
+        archive_dir = (base / "runs" / str(previous["id"])).resolve()
+        if base not in archive_dir.parents or not (archive_dir / "units.json").is_file():
+            continue
+        try:
+            saved_units = json.loads((archive_dir / "units.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if saved_units != job.units:
+            continue
+        archived = {p.name: p for rel in previous.get("outputs", [])
+                    if (p := local_file(rel)) is not None and archive_dir in p.parents}
+        if all(p.name in archived and p.stat().st_size == archived[p.name].stat().st_size
+               and digest(p) == digest(archived[p.name]) for p in current):
+            if job.data.get("active_run") != previous["id"]:
+                job.data["active_run"] = previous["id"]
+                job.save()
+            return None
+    cfg = project_config_of(s)
+    if job.data.get("translation_model"):
+        cfg["llm_model"] = job.data["translation_model"]
+    saved = new_run(job, "original", cfg)
+    saved["note"] = "Preserved before regeneration. Settings are approximate for this existing output."
+    try:
+        snapshot(job, saved)
+        saved["status"] = "done"
+    except BaseException:
+        saved["status"] = "error"
+        job.save()
+        raise
+    job.save()
+    return saved
 
 
 def activate(job, rid):

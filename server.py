@@ -6,6 +6,7 @@ Long GPU work (prepare, dub, re-render) runs one job at a time in a background q
 Quick edits (text, speaker, split/merge) are immediate. LLM edits (re-translate, shorten) wait for the GPU queue.
 """
 import collections
+import copy
 import datetime
 import json
 import os
@@ -140,8 +141,9 @@ def worker():
                     st["status"] = "cancelled"
             try:
                 j = get_job(t.job_id)
-                j.data["stage"] = "review" if j.units and all(u.get("en") for u in j.units) else "cancelled"
-                j.save()
+                if j.data.get("stage") != "done":
+                    j.data["stage"] = "review" if j.units and all(u.get("en") for u in j.units) else "cancelled"
+                    j.save()
             except Exception:  # noqa: BLE001
                 pass
         except Exception as e:  # noqa: BLE001
@@ -192,7 +194,8 @@ def job_summary(job: Job):
             "stage": job.data.get("stage"), "duration": job.data.get("duration"), "lines": len(units),
             "crit": sev.count("crit"), "warn": sev.count("warn"), "thumb": thumb(job),
             "task": t.view() if t else None, "outputs": job.data.get("outputs", []),
-            "direction": pipeline.direction(job), "languages": tracks.languages(job)}
+            "direction": pipeline.direction(job), "languages": tracks.languages(job),
+            "selected_languages": job.data.get("selected_languages", tracks.languages(job))}
 
 
 def job_full(job: Job):
@@ -520,20 +523,13 @@ def job_for_url(url):
 
 @app.post("/api/jobs/url")
 def create_job_from_url(body: dict = Body(...)):
-    """Add a video by link. A video already in the app is refused (409, with the existing job's id) unless
-    "force" is set. "start": true dubs it straight away with "config" (default: the panel's last settings)."""
+    """Add and download a source. Dubbing starts only after the settings/languages are chosen."""
     url = str(body.get("url", "")).strip()
     if not re.match(r"https?://\S+$", url):
         raise HTTPException(400, "Paste a full link starting with http:// or https://")
     existing = None if body.get("force") else job_for_url(url)
     if existing:
-        d, msg = body.get("direction"), "This video is already in the app."
-        ej = get_job(existing)
-        busy = (t := tasks.get(existing)) and t.state in ("queued", "running")
-        if d in pipeline.DIRECTIONS and d not in tracks.languages(ej) and not busy and                 d.split("-")[0] == pipeline.direction(ej).split("-")[0]:
-            tracks.switch(ej, d)               # same video, another language: one project, a new language in it
-            msg = f"This video is already in the app: {pipeline.DIRECTIONS[d][1]} added to it."
-        raise HTTPException(409, {"message": msg, "job": existing})
+        raise HTTPException(409, {"message": "This video is already in the app. Choose its languages there.", "job": existing})
     host = re.sub(r"^https?://(www\.|m\.|mobile\.)?", "", url).split("/")[0]
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     base = f"{re.sub(r'[^A-Za-z0-9_-]+', '_', host)[:30]}_{stamp}"
@@ -546,11 +542,7 @@ def create_job_from_url(body: dict = Body(...)):
     job.data = {"source": None, "original_name": url, "source_url": url, "created": stamp, "stage": "queued", "units": [],
                 "direction": body.get("direction") if body.get("direction") in pipeline.DIRECTIONS else "ar-en"}
     job.save()
-    if body.get("start"):
-        cfg = body.get("config") or (json.loads(LAST_PANEL.read_text(encoding="utf-8")) if LAST_PANEL.exists() else {})
-        start_run(job.dir.name, "full", cfg, download_url=url)
-    else:
-        start_new_job(job.dir.name, download_url=url)
+    start_new_job(job.dir.name, download_url=url)
     return job_summary(job)
 
 
@@ -979,9 +971,14 @@ def start_run(job_id, kind, overrides=None, download_url=None, through=None):
         raise HTTPException(400, "This language has no translation yet: run step 3, Translate, first.")
     if kind == "render" and not any(u.get("tts") for u in job.units):
         raise HTTPException(400, "Nothing voiced yet: run step 4, Dub, first.")
-    s = pipeline.for_direction(job, runs.settings_with(overrides))
-    runs.ensure_base(job, Settings.load())
-    r = runs.new_run(job, kind if len(steps) <= 1 else "full" if steps == STEPS else f"{first}+", runs.config_of(s))
+    try:
+        shared = runs.project_settings(job, overrides, [pipeline.direction(job)] if "voice" in steps else None)
+        s = pipeline.for_direction(job, shared, validate_voices="voice" in steps)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e))
+    runs.set_project_config(job, runs.project_config_of(shared))
+    runs.ensure_working_archive(job, shared)
+    r = runs.new_run(job, kind if len(steps) <= 1 else "full" if steps == STEPS else f"{first}+", runs.project_config_of(shared))
     if len(steps) > 1 and steps != STEPS:
         r["kind_label"] = " → ".join(runs.KINDS[x] for x in steps)
         job.save()
@@ -1055,21 +1052,278 @@ def start_run(job_id, kind, overrides=None, download_url=None, through=None):
 
 
 def start_new_job(job_id, download_url=None):
-    """New upload or link. By default nothing heavy starts: the job waits ('ready') so the user can set the
-    Experiment panel and press Start. Links are downloaded straight away (no GPU) so the video can be previewed.
-    With 'Start new videos automatically' on, it goes straight to a finished dub with the panel's last settings."""
-    if Settings.load().auto_dub:
-        last = json.loads(LAST_PANEL.read_text(encoding="utf-8")) if LAST_PANEL.exists() else {}
-        return start_run(job_id, "full", last, download_url=download_url)
+    """Download/preview only: every new source waits for shared options and selected languages."""
+    job = get_job(job_id)
+    if not job.data.get("panel_config"):
+        try:
+            last = json.loads(LAST_PANEL.read_text(encoding="utf-8")) if LAST_PANEL.exists() else {}
+        except (OSError, ValueError):
+            last = {}
+        runs.set_project_config(job, last)
+    job.data.setdefault("selected_languages", [pipeline.direction(job)])
+    job.save()
     if download_url:
         def run(t: Task):
             t.on_stage("download", 0.0)
             download(job_id, download_url, t)
             set_stage(get_job(job_id), "ready")
-            t.say("Downloaded. Check the settings on the right, then press Start all.")
+            t.say("Downloaded. Choose your shared settings and languages, then press Create selected dubs.")
         return enqueue(job_id, "download", [("download", "Download video")], run).view()
     set_stage(get_job(job_id), "ready")
     return {"state": "idle"}
+
+
+def selected_directions(job, values):
+    """Validate a selection without switching the current output or creating tracks."""
+    if not isinstance(values, list) or not values or len(values) > len(pipeline.DIRECTIONS):
+        raise HTTPException(400, "Select at least one target language.")
+    source = pipeline.direction(job).split("-")[0]
+    selected = []
+    for value in values:
+        if not isinstance(value, str) or value not in pipeline.DIRECTIONS or value.split("-")[0] != source:
+            raise HTTPException(400, "Choose supported target languages for this video's source language.")
+        if value in selected:
+            raise HTTPException(400, "Each target language can only be selected once.")
+        selected.append(value)
+    return selected
+
+
+@app.put("/api/jobs/{job_id}/languages")
+@preserve_publishing_output
+def save_languages(job_id: str, body: dict = Body(...)):
+    job = get_job(job_id)
+    task = tasks.get(job_id)
+    if task and task.state in ("queued", "running") and task.kind != "download":
+        raise HTTPException(409, "Wait for this video's current task before changing its languages.")
+    job.data["selected_languages"] = [] if body.get("languages") == [] else selected_directions(job, body.get("languages"))
+    job.save()
+    return {"selected_languages": job.data["selected_languages"]}
+
+
+@preserve_publishing_output
+def start_language_batch(job_id, languages, overrides=None, kind="create", through=None):
+    """Run only the checked tracks, sharing source analysis and an immutable preset."""
+    job = get_job(job_id)
+    task = tasks.get(job_id)
+    if task and task.state in ("queued", "running"):
+        raise HTTPException(409, "This video is already running; wait for it or cancel it first.")
+    selected = selected_directions(job, languages)
+    if kind not in STEPS + ["create", "full", "render"]:
+        raise HTTPException(400, "Unknown re-run option.")
+    if kind in ("create", "full"):
+        steps = list(STEPS)
+    elif kind == "render":
+        steps = []
+    else:
+        last = through or kind
+        if last not in STEPS or STEPS.index(last) < STEPS.index(kind):
+            raise HTTPException(400, "Choose an end stage at or after the starting stage.")
+        steps = STEPS[STEPS.index(kind):STEPS.index(last) + 1]
+    if kind == "create" and (job.data.get("base_units") or job.units):
+        steps = [step for step in steps if step not in ("transcribe", "proofread")]
+    shared_steps = [step for step in steps if step in ("transcribe", "proofread")]
+    target_steps = [step for step in steps if step in ("translate", "voice")]
+    needs_voice = "voice" in target_steps
+    snapshots = {**(job.data.get("tracks") or {}), pipeline.direction(job): job.data}
+    if kind != "create":
+        for d in selected:
+            if d not in snapshots:
+                raise HTTPException(400, "Choose existing language tracks to re-run.")
+            units = snapshots[d].get("units") or []
+            if "transcribe" not in steps and not units:
+                raise HTTPException(400, f"Transcribe {pipeline.DIRECTIONS[d][1]} first.")
+            if needs_voice and "translate" not in steps and not any((u.get("en") or "").strip() for u in units):
+                raise HTTPException(400, f"Translate {pipeline.DIRECTIONS[d][1]} before re-voicing it.")
+            if kind == "render" and not any(u.get("tts") for u in units):
+                raise HTTPException(400, f"Create voices for {pipeline.DIRECTIONS[d][1]} before re-rendering it.")
+            if kind == "render" and any(not isinstance(u["tts"], dict) or not u["tts"].get("wav")
+                                         or job.dir.resolve() not in (job.dir / u["tts"]["wav"]).resolve().parents
+                                         or not (job.dir / u["tts"]["wav"]).is_file()
+                                         for u in units if u.get("tts")):
+                raise HTTPException(400, f"Some saved {pipeline.DIRECTIONS[d][1]} audio is missing. Re-voice it first.")
+    try:
+        shared = runs.project_settings(job, overrides, selected if needs_voice else None)
+        config = runs.project_config_of(shared)
+        adapted = {}
+        for d in selected:
+            target_job = copy.copy(job)
+            target_job.data = dict(job.data, direction=d)
+            adapted[d] = pipeline.for_direction(target_job, shared, validate_voices=needs_voice)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e))
+    if not job.data.get("source") and not job.data.get("source_url"):
+        raise HTTPException(400, "Add a source video before creating dubs.")
+    runs.set_project_config(job, config)
+    if kind == "create":
+        job.data["selected_languages"] = list(selected)
+        job.save()
+    LAST_PANEL.parent.mkdir(parents=True, exist_ok=True)
+    LAST_PANEL.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    first_settings = adapted[selected[0]]
+    download_url = job.data.get("source_url") if not job.data.get("source") else None
+    source_keys = {key for step in shared_steps for key in pipeline.STEP_STAGES[step]}
+    stages = ([("download", "Download video")] if download_url else [])
+    stages += [(key, label) for key, label in pipeline.prepare_stages(first_settings) if key in source_keys]
+    for d in selected:
+        target_stages = [(key, label) for key, label in pipeline.prepare_stages(adapted[d])
+                         if "translate" in target_steps and key in pipeline.STEP_STAGES["translate"]]
+        if needs_voice:
+            target_stages += pipeline.DUB_STAGES
+        elif kind == "render":
+            target_stages += pipeline.DUB_STAGES[1:]
+        stages += [(f"{d}:{key}", f"{pipeline.DIRECTIONS[d][1]} · {label}") for key, label in target_stages]
+
+    def run(t: Task):
+        completed, errors, preserved, before_tracks = [], [], {}, {}
+        source_finished = False
+        original_job = get_job(job_id)
+        original_direction = pipeline.direction(original_job)
+        source_state = {key: copy.deepcopy(original_job.data[key]) for key in ("base_units", "asr_model", "second_model")
+                        if key in original_job.data}
+        source_steps = {key: copy.deepcopy(value) for key, value in (original_job.data.get("steps") or {}).items()
+                        if key not in tracks.LANG_STEPS}
+        try:
+            t.say(f"Working on {len(selected)} selected language(s) with one shared preset.")
+            if download_url:
+                t.on_stage("download", 0.0)
+                download(job_id, download_url, t)
+            # Archive BEFORE shared source work; unselected tracks are never changed.
+            for d in selected:
+                t.say(f"Preserving previous {pipeline.DIRECTIONS[d][1]} output…")
+                j = get_job(job_id)
+                tracks.switch(j, d)
+                runs.ensure_working_archive(j, shared)
+                preserved[d] = (j.data.get("active_run"), copy.deepcopy(j.data.get("share")))
+                before_tracks[d] = {key: copy.deepcopy(j.data.get(key)) for key in tracks.TRACK_KEYS}
+            j = get_job(job_id)
+            tracks.switch(j, selected[0])
+            if "transcribe" in steps or target_steps:
+                engines.ensure_speech(first_settings)
+            if shared_steps:
+                if "transcribe" not in shared_steps:
+                    j.data["units"] = copy.deepcopy(j.data.get("base_units") or tracks.source_lines(j.units))
+                    j.save()
+                for step in shared_steps:
+                    j = get_job(job_id)
+                    set_stage(j, "preparing")
+                    getattr(pipeline, step)(j, first_settings, t.say, t.on_stage)
+            j = get_job(job_id)
+            if not j.data.get("base_units"):
+                tracks.remember_source(j)
+                j.save()
+            base_units = copy.deepcopy(j.data.get("base_units") or [])
+            if not base_units:
+                raise RuntimeError("No source speech was found. Check the source transcript before dubbing.")
+            source_finished = True
+            for d in selected:
+                t.say(f"Starting {pipeline.DIRECTIONS[d][1]}…")
+                j = get_job(job_id)
+                tracks.switch(j, d)
+                previous_run, previous_share = preserved[d]
+                record_kind = "full" if kind == "create" else f"{kind}+" if len(steps) > 1 and kind != "full" else kind
+                record = runs.new_run(j, record_kind, config)
+                rid = record["id"]
+                record["status"] = "running"
+                label = " → ".join(runs.KINDS[step] for step in steps) if record_kind.endswith("+") else runs.KINDS.get(record_kind, record_kind)
+                record["kind_label"] = f"{pipeline.DIRECTIONS[d][1]} · {label}"
+                if kind in ("create", "full") or shared_steps:
+                    j.data["units"] = copy.deepcopy(base_units)
+                if "translate" in target_steps or shared_steps:
+                    j.data.pop("share", None)
+                if kind != "render":
+                    j.data.pop("flex_plan", None)
+                j.data["outputs"] = []
+                j.save()
+                def on_stage(key, frac=None):
+                    t.on_stage(f"{d}:{key}", frac)
+                try:
+                    for step in target_steps:
+                        j = get_job(job_id)
+                        set_stage(j, "dubbing" if step == "voice" else "preparing")
+                        fn = pipeline.dub if step == "voice" else pipeline.translate_step
+                        fn(j, adapted[d], t.say, on_stage)
+                    j = get_job(job_id)
+                    if kind == "render":
+                        on_stage("mix")
+                        pipeline.ensure_background(j, adapted[d], t.say)
+                        units, duration, tail = pipeline.build_track(j, adapted[d])
+                        on_stage("render")
+                        outputs = render.render(j, adapted[d], units, duration, tail)
+                        j.data["outputs"] = [p.relative_to(j.dir).as_posix() for p in outputs]
+                        j.data["stage"] = "done"
+                        j.save()
+                    elif not needs_voice:
+                        set_stage(j, "review")
+                    record = runs.get_run(j, rid)
+                    record.update(status="done", finished=runs._now())
+                    runs.snapshot(j, record)
+                    completed.append(d)
+                    t.say(f"{pipeline.DIRECTIONS[d][1]} saved as run #{rid}.")
+                except BaseException as e:
+                    j = get_job(job_id)
+                    record = runs.get_run(j, rid)
+                    record.update(status="cancelled" if t.cancel or isinstance(e, Cancelled) else "error",
+                                  finished=runs._now(), error=str(e))
+                    j.save()
+                    if previous_run:
+                        runs.activate(j, previous_run)
+                        j.data["share"] = previous_share
+                        j.save()
+                    if t.cancel or isinstance(e, Cancelled) or not isinstance(e, Exception):
+                        raise
+                    errors.append(f"{pipeline.DIRECTIONS[d][1]}: {e}")
+                    for st in t.stages:
+                        if st["key"].startswith(f"{d}:"):
+                            if st["status"] == "running":
+                                st.update(status="error", ended=time.time())
+                            elif st["status"] == "pending":
+                                st.update(status="skipped", ended=time.time())
+                    t.say(f"Could not finish {pipeline.DIRECTIONS[d][1]}: {e}. Continuing with the next language.")
+            if errors:
+                raise RuntimeError(f"{len(completed)} of {len(selected)} languages finished. " + " | ".join(errors))
+        except BaseException:
+            if not source_finished:
+                for d, (previous_run, previous_share) in preserved.items():
+                    j = get_job(job_id)
+                    if previous_run:
+                        runs.activate(j, previous_run)
+                        j.data["share"] = previous_share
+                    else:
+                        tracks.switch(j, d)
+                        for key, value in before_tracks[d].items():
+                            if value is None:
+                                j.data.pop(key, None)
+                            else:
+                                j.data[key] = copy.deepcopy(value)
+                    j.save()
+                if shared_steps:
+                    j = get_job(job_id)
+                    for key in ("base_units", "asr_model", "second_model"):
+                        if key in source_state:
+                            j.data[key] = source_state[key]
+                        else:
+                            j.data.pop(key, None)
+                    language_steps = {key: value for key, value in (j.data.get("steps") or {}).items()
+                                      if key in tracks.LANG_STEPS}
+                    j.data["steps"] = {**source_steps, **language_steps}
+                    j.save()
+            raise
+        finally:
+            j = get_job(job_id)
+            tracks.switch(j, completed[0] if completed else original_direction)
+
+    return enqueue(job_id, "languages", stages, run).view()
+
+
+@app.post("/api/jobs/{job_id}/dub-languages")
+def create_language_dubs(job_id: str, body: dict = Body(...)):
+    return start_language_batch(job_id, body.get("languages"), body.get("config") or {})
+
+
+@app.post("/api/jobs/{job_id}/rerun-languages")
+def rerun_language_dubs(job_id: str, body: dict = Body(...)):
+    return start_language_batch(job_id, body.get("languages"), body.get("config") or {},
+                                kind=body.get("kind", "voice"), through=body.get("through"))
 
 
 @app.post("/api/jobs/{job_id}/runs")
@@ -1084,12 +1338,17 @@ LAST_PANEL = WORKSPACE / "_last_panel.json"
 
 
 @app.put("/api/jobs/{job_id}/panel")
+@preserve_publishing_output
 def save_panel(job_id: str, body: dict = Body(...)):
     """Remember the Experiment panel's choices for this job, and as the starting point for the next job."""
     job = get_job(job_id)
-    cfg = {k: v for k, v in (body.get("config") or {}).items() if k in runs.RUN_FIELDS}
-    job.data["panel_config"] = cfg
-    job.save()
+    task = tasks.get(job_id)
+    if task and task.state in ("queued", "running") and task.kind != "download":
+        raise HTTPException(409, "Wait for this video's current task before changing its preset.")
+    try:
+        cfg = runs.set_project_config(job, body.get("config") or {})
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, str(e))
     LAST_PANEL.parent.mkdir(parents=True, exist_ok=True)
     LAST_PANEL.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     return {"saved": True}

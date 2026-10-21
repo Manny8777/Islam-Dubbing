@@ -2,9 +2,11 @@
 
 Dub Arabic lectures and short clips into English, French, Spanish, Urdu or Brazilian Portuguese on your own gaming GPU. English → Arabic is also available. Local voice engines have no per-minute API fees. Optional cloud models and publishing send only the content needed for those features.
 
-Each project shares its original video and source transcript. Add a language from the language tabs; its translation, voice files, render history, title and description stay separate. The main screen follows Source → Language → Review → Output, with advanced settings and past runs in expandable sections.
+Add a video, choose the shared general settings in the right sidebar, tick the target languages, and click **Create selected dubs**. Uploading or selecting a language never starts generation automatically. Every selected language uses the same preset; each keeps its own translation, voice files, render history, title and description. Source transcription and proofreading run once for a new project; existing projects reuse their source transcript unless you explicitly re-run those stages.
 
-Higgs Audio 3 is the default voice engine for French, Spanish, Urdu and Portuguese. Chatterbox is an alternative for French, Spanish and Portuguese; it does not support Urdu. Urdu uses right-to-left captions and the installed Mehr Nastaliq font. Translation and pronunciation still need human review before publishing.
+On **Output**, switch the preview with the language tabs. Under **Re-run languages** in the sidebar, tick only the versions you want to change, then use **Re-voice selected**, **Re-render selected**, **Re-run selected**, or a custom stage range. For example, selecting French alone leaves the English rendition unchanged. Earlier finished runs remain in History.
+
+Choose one compatible speaker engine for all checked languages. Higgs Audio 3 supports every offered language; Chatterbox is an alternative for French, Spanish and Portuguese but does not support Urdu. An incompatible selection is rejected before generation, without silently changing your preset. Urdu uses right-to-left captions and the installed Mehr Nastaliq font. Translation and pronunciation still need human review before publishing.
 
 ## Publish to DeenDub
 
@@ -67,8 +69,8 @@ second-opinion model. Everything also runs on the CPU, slowly.
 
 ![Review](docs/review.jpg)
 
-1. **New dub**: drop one or more videos on the sidebar or the start page. Each one is queued and processed in turn, with
-   live progress for every stage (transcribe, second pass, speakers, proofread, translate, second opinion, checks). If the
+1. **New dub**: drop one or more videos on the sidebar or the start page. Choose each project's options and languages,
+   then start the selected dubs. They run sequentially with progress for each stage and language. If the
    video already has captions burned into a black box, the app finds it and covers it with the new subtitles.
 2. **Review**: the *Needs attention* filter shows red and amber lines first. For each line you can:
    - ▶ play that moment of the original video (or press <kbd>Space</kbd>; <kbd>J</kbd>/<kbd>K</kbd> move between lines)
@@ -76,7 +78,7 @@ second-opinion model. Everything also runs on the CPU, slowly.
    - fix a warning with its own button: *Use suggested Arabic*, *Shorten*, *Re-translate*, *Use 2nd model's*
    - preview the English voice, split the line (two speakers in one line) or merge it with the next
 
-   Then press *Approve and dub*.
+   Use the sidebar stage controls to continue after reviewing.
 3. **Output**: watch the dub (and flip to the original to compare), download the video and subtitles, and change subtitle,
    caption-cover or volume options. *Re-render* applies them in seconds without re-generating voices.
 

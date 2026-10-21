@@ -36,34 +36,41 @@ class LanguageRoutingTests(unittest.TestCase):
         self.assertEqual(languages.LANGUAGES["ur"]["voice_engines"], ["higgs"])
         self.assertEqual(languages.LANGUAGES["pt"]["iso3"], "por")
 
-    def test_all_new_targets_clone_with_supported_engine_without_mutating_defaults(self):
+    def test_all_new_targets_preserve_shared_voices_without_mutating_defaults(self):
         original = Settings()
-        original.voices = {"S1": {"engine": "breeze", "voice": "bm_lewis"}, "S2": {"engine": "indextts"}}
+        original.voices = {"S1": {"engine": "higgs", "voice": "clone", "speed": 1.12, "follow_line": False},
+                           "S2": {"engine": "higgs", "voice": "bm_lewis", "speed": .94}}
         for target in ("es", "ur", "pt"):
             with self.subTest(target=target):
                 selected = pipeline.for_direction(Job(".", f"ar-{target}"), original)
                 self.assertEqual(set(selected.voices), {"S1", "S2"})
-                self.assertTrue(all(v["engine"] == "higgs" and v["voice"] == "clone" and v["lang"] == target
+                self.assertTrue(all(v["engine"] == "higgs" and v["lang"] == target
                                     for v in selected.voices.values()))
+                self.assertEqual(selected.voices["S1"]["speed"], 1.12)
+                self.assertFalse(selected.voices["S1"]["follow_line"])
+                self.assertEqual(selected.voices["S2"]["voice"], "bm_lewis")
                 self.assertTrue(selected.keep_dhikr)
-                self.assertEqual(original.voices["S1"]["engine"], "breeze")
+                self.assertNotIn("lang", original.voices["S1"])
         self.assertEqual(Settings().fr_voice_engine, "higgs")
         self.assertEqual(Settings().ar_voice_engine, "chatterbox")
 
     def test_chatterbox_supported_choices_and_urdu_rejected_before_generation(self):
         settings = Settings()
+        for voice in settings.voices.values():
+            voice["engine"] = "chatterbox"
         for code in ("fr", "es", "pt"):
-            setattr(settings, f"{code}_voice_engine", "chatterbox")
             chosen = pipeline.for_direction(Job(".", f"ar-{code}"), settings)
             self.assertEqual(chosen.voices["S1"]["engine"], "chatterbox")
             self.assertEqual(chosen.voices["S1"]["lang"], code)
-        settings.ur_voice_engine = "chatterbox"
-        with self.assertRaisesRegex(ValueError, "Urdu dubbing requires higgs"):
+        with self.assertRaisesRegex(ValueError, "Urdu cannot use chatterbox"):
             pipeline.for_direction(Job(".", "ar-ur"), settings)
 
     def test_english_direction_settings_are_unchanged(self):
         settings = Settings()
-        self.assertIs(pipeline.for_direction(Job(".", "ar-en"), settings), settings)
+        routed = pipeline.for_direction(Job(".", "ar-en"), settings)
+        self.assertEqual(runs.project_config_of(routed), runs.project_config_of(settings))
+        self.assertEqual(routed.voices["S1"]["lang"], "en")
+        self.assertNotIn("lang", settings.voices["S1"])
 
     def test_unsupported_engine_cannot_bypass_voice_routing(self):
         voice = pipeline.Voicer.__new__(pipeline.Voicer)

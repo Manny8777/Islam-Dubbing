@@ -50,3 +50,30 @@ def voice_engine(target, configured=None):
         choices = " or ".join(language["voice_engines"])
         raise ValueError(f"{language['name']} dubbing requires {choices}; {engine} cannot voice this language here.")
     return engine
+
+
+def shared_voice_engines(directions):
+    """Engines that can voice every selected target using the same preset."""
+    selected = list(directions or [])
+    if not selected:
+        raise ValueError("Choose at least one dub language.")
+    targets = [target_language(direction) for direction in selected]
+    return [engine for engine in LANGUAGES[targets[0]]["voice_engines"]
+            if all(engine in LANGUAGES[target]["voice_engines"] for target in targets)]
+
+
+def validate_shared_voices(voices, directions):
+    """Reject an incompatible shared engine before any language starts generating."""
+    selected = list(directions or [])
+    choices = shared_voice_engines(selected)
+    if not voices:
+        raise ValueError("Choose at least one speaker voice for this project.")
+    for speaker, voice in voices.items():
+        engine = (voice or {}).get("engine")
+        for direction in selected:
+            target = target_language(direction)
+            if engine not in LANGUAGES[target]["voice_engines"]:
+                supported = " or ".join(choices)
+                raise ValueError(f"{speaker}: {LANGUAGES[target]['name']} cannot use {engine or 'an unset engine'} "
+                                 f"here. Choose {supported} for the shared preset.")
+    return choices

@@ -8,7 +8,8 @@ from the shared source lines (job.data["base_units"], saved after Transcribe and
 import copy
 from .languages import DIRECTIONS
 
-# what belongs to one language
+# What belongs to one language. panel_config and selected_languages are project
+# settings: never pack them into a track or restore them when opening a language.
 TRACK_KEYS = ("units", "outputs", "active_run", "translation_model", "flex_plan", "share", "stage")
 LANG_STEPS = ("translate", "voice")          # job.data["steps"] entries that belong to a language
 # per-line fields made by Translate and Dub; the rest (Arabic, timing, speaker, tone) is shared

@@ -18,7 +18,7 @@ from . import checks, crosscheck
 from .checks import DHIKR_RE, TAG_RE, dhikr_parts, spoken
 from .backends import ChatLLM, SpeechWorker
 from .config import WORKSPACE, Settings
-from .languages import DIRECTIONS, LANGUAGES, direction_codes, target_language, voice_engine
+from .languages import DIRECTIONS, LANGUAGES, direction_codes, target_language, voice_engine, validate_shared_voices
 from . import render
 
 SR = 24000
@@ -100,35 +100,27 @@ def direction(job: Job):
     return d if d in DIRECTIONS else "ar-en"
 
 
-def for_direction(job: Job, s: Settings):
-    """The run's settings adjusted to the video's direction. English -> Arabic: Whisper hears English (the Arabic-only
-    recognisers can't), the Arabic-only steps (proofread, tashkeel, kept dhikr, questioner detection) are off, and
-    every speaker is voiced in Arabic copying the speaker's own voice, by Chatterbox Multilingual or Higgs 3
-    (Settings.ar_voice_engine; the other engines have no Arabic)."""
-    if target_language(direction(job)) in ("fr", "es", "ur", "pt"):
-        import copy
-        s = copy.deepcopy(s)
-        target = target_language(direction(job))
-        engine = voice_engine(target, getattr(s, f"{target}_voice_engine", None))
-        if engine == "chatterbox":
-            voice = {"engine": "chatterbox", "voice": "clone", "lang": target, "emotion": 0.5, "speed": 1.0}
-        else:
-            voice = {"engine": "higgs", "voice": "clone", "lang": target, "follow_line": True, "speed": 1.0}
-        s.voices = {sp: dict(voice) for sp in (s.voices or {"S1": {}})}
-        return s
-    if direction(job) != "en-ar":
-        return s
+def for_direction(job: Job, s: Settings, *, validate_voices=True):
+    """Route one shared project preset to a target without resetting voice controls.
+
+    The source-specific Arabic analysis steps do not apply to English input. All
+    other choices, including each speaker's engine, reference, speed and delivery,
+    remain identical across targets. Unsupported engines fail instead of changing.
+    Render/text-only work can skip engine validation because it does not voice audio.
+    """
     import copy
+    selected = direction(job)
+    if validate_voices:
+        validate_shared_voices(s.voices, [selected])
     s = copy.deepcopy(s)
-    s.source_language, s.initial_prompt = "en", ""
-    if ":" in (s.whisper_model or ""):
-        s.whisper_model = "large-v3"
-    s.guess_speakers = s.keep_dhikr = s.tashkeel = s.proofread_arabic = s.smart_blocks = False
-    if s.ar_voice_engine == "higgs":
-        voice = {"engine": "higgs", "voice": "clone", "lang": "ar", "follow_line": True, "speed": 1.0}
-    else:
-        voice = {"engine": "chatterbox", "voice": "clone", "lang": "ar", "emotion": 0.33, "accent": 1.0, "speed": 1.0}
-    s.voices = {sp: dict(voice) for sp in (s.voices or {"S1": {}})}
+    source, target = direction_codes(selected)
+    s.source_language = source
+    s.voices = {speaker: {**voice, "lang": target} for speaker, voice in s.voices.items()}
+    if source == "en":
+        s.initial_prompt = ""
+        if ":" in (s.whisper_model or ""):
+            s.whisper_model = "large-v3"
+        s.guess_speakers = s.keep_dhikr = s.tashkeel = s.proofread_arabic = s.smart_blocks = False
     return s
 
 
@@ -216,6 +208,21 @@ def ensure_background(job: Job, s: Settings, log=print):
         voice.unlink(missing_ok=True)
 
 
+def invalidate_speaker_references(job: Job):
+    """Source transcription can reassign S1/S2: discard only label-bound voice caches."""
+    directory = job.dir.resolve()
+    work = (directory / "work").resolve()
+    if work.parent != directory:
+        raise ValueError("The source reference cache is outside this project's work folder.")
+    if not work.is_dir():
+        return
+    for pattern in ("speaker_clean_*.wav", "anchor_*.wav"):
+        for candidate in work.glob(pattern):
+            resolved = candidate.resolve()
+            if resolved.parent == work and resolved.is_file():
+                candidate.unlink()
+
+
 def transcribe(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     on_stage("extract")
     a16 = job.path("work", "audio16k.wav")
@@ -228,6 +235,7 @@ def transcribe(job: Job, s: Settings, log=print, on_stage=_noop_stage):
         on_stage("clean")
         cleaned = clean_audio(job, s, log)
     job.data["audio_cleaned"] = cleaned
+    invalidate_speaker_references(job)
     shutil.rmtree(job.path("work", "emo"), ignore_errors=True)     # emotion samples come from this audio
     if not cleaned:
         shutil.copyfile(raw16, a16)
@@ -2061,10 +2069,9 @@ class Voicer:
     def voice_of(self, u):
         voice = self.s.voices.get(u["speaker"]) or next(iter(self.s.voices.values()))
         target = target_language(direction(self.job))
-        if target != "en":
-            voice_engine(target, voice.get("engine"))
-            if voice.get("lang") != target:
-                voice = {**voice, "lang": target}
+        voice_engine(target, voice.get("engine"))
+        if voice.get("lang") != target:
+            voice = {**voice, "lang": target}
         return voice
 
     def clone_of(self, u):
@@ -2072,13 +2079,34 @@ class Voicer:
             self.clones[u["speaker"]] = clone_reference(self.job, u["speaker"])
         return self.clones[u["speaker"]]
 
+    def line_ref_path(self, u, base):
+        """Reference caches follow the exact source span, audio and speaker sample."""
+        source = self.job.path("work", "audio24k.wav")
+        stat = source.stat()
+        signature = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        cached = getattr(self, "_line_ref_source", None)
+        if cached is None or cached[0] != signature:
+            digest = hashlib.sha256()
+            with source.open("rb") as audio:
+                while chunk := audio.read(1024 * 1024):
+                    digest.update(chunk)
+            cached = self._line_ref_source = (signature, digest.hexdigest())
+        identity = [u["speaker"], u["start"], u["end"], LINE_REF_MAX_S, cached[1],
+                    hashlib.sha256(base.read_bytes()).hexdigest()]
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:20]
+        return self.job.path("work", f"ref_line_{u['id']:04d}_{key}.wav")
+
     def line_ref(self, u):
         """Higgs "follow each line's emotion": the speaker's usual voice sample, a short pause, then this line's own
         original Arabic (its last LINE_REF_MAX_S seconds). Higgs has no emotion setting and carries on most from
         the end of its reference, so it picks up the energy and pace of this moment while the long sample keeps the
         voice. Falls back to the usual sample when the line can't be cut."""
         base, base_text = self.clone_of(u)
-        out = self.job.path("work", f"ref_line_{u['id']:04d}_{u['start']:.2f}.wav")
+        try:
+            out = self.line_ref_path(u, base)
+        except OSError as e:
+            self.log(f"  line {u['id']}: couldn't check its source reference ({str(e)[:100]}), using the usual one")
+            return base, base_text
         if not out.exists():
             try:
                 a, sr = sf.read(base, dtype="float32")
@@ -2329,7 +2357,8 @@ class Voicer:
     def key(self, u, v):
         """Cache key: changes when the text, the voice settings or either sample changes."""
         voice_ref, emo_ref = self.refs(u, v)
-        knobs = [hashlib.sha1(voice_ref.read_bytes()).hexdigest()[:8], bool(emo_ref), self.s.squeeze_pauses]
+        emotion_key = hashlib.sha256(emo_ref.read_bytes()).hexdigest() if emo_ref else False
+        knobs = [hashlib.sha1(voice_ref.read_bytes()).hexdigest()[:8], emotion_key, self.s.squeeze_pauses]
         if self.s.keep_dhikr and DHIKR_RE.search(u["en"]):
             knobs.append(u["en"])                     # which words play from the original
         if v.get("voice") == "clone_neutral" or (v.get("voice") == "anchor" and v.get("final_vc")):
