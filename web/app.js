@@ -49,6 +49,32 @@ async function loadHealth() {
 }
 
 // ------------------------------------------------------------------ sidebar
+let historyOpen = false;
+function setHistoryOpen(open) {
+  historyOpen = !!open;
+  const side = $("#historySidebar"), button = $("#historyBtn");
+  side.classList.toggle("history-open", historyOpen);
+  $("#historyBackdrop").hidden = !historyOpen;
+  button.setAttribute("aria-expanded", String(historyOpen));
+  $("#main").inert = historyOpen;
+  $("header.top").inert = historyOpen;
+  if (historyOpen) {
+    side.setAttribute("role", "dialog"); side.setAttribute("aria-modal", "true");
+    $("#search").focus();
+  } else {
+    side.removeAttribute("role"); side.removeAttribute("aria-modal");
+    button.focus();
+  }
+}
+function historyKeydown(e) {
+  if (!historyOpen) return;
+  if (e.key === "Escape") { e.preventDefault(); setHistoryOpen(false); return; }
+  if (e.key !== "Tab") return;
+  const focusable = $$("button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href], [tabindex='0']", $("#historySidebar"));
+  const first = focusable[0], last = focusable.at(-1);
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+}
 async function loadJobs() {
   try { state.jobs = (await api("/api/jobs")).jobs; } catch { return; }
   renderJobs();
@@ -75,7 +101,7 @@ function renderJobs() {
   $("#jobs").innerHTML = (list.length ? `<h4>History · ${list.length}</h4>` : `<p class="muted" style="padding:10px">No dubs yet.</p>`) +
     list.map(j => {
       const run = j.task && (j.task.state === "running" || j.task.state === "queued");
-      return `<div class="jobitem ${j.id === state.jobId ? "active" : ""}" data-id="${esc(j.id)}">
+      return `<div class="jobitem ${j.id === state.jobId ? "active" : ""}" data-id="${esc(j.id)}" role="button" tabindex="0">
         ${j.thumb ? `<img src="${esc(j.thumb)}" loading="lazy" alt="">` : `<div class="noimg"></div>`}
         <div style="min-width:0">
           <div class="t" title="${esc(j.name)}">${esc(j.name || j.id)}</div>
@@ -85,7 +111,10 @@ function renderJobs() {
           ${run ? `<div class="mini-bar"><i style="width:${Math.round(taskFrac(j.task) * 100)}%"></i></div>` : ""}
         </div></div>`;
     }).join("");
-  $$(".jobitem").forEach(el => el.onclick = () => openJob(el.dataset.id));
+  $$(".jobitem").forEach(el => {
+    el.onclick = () => { if (historyOpen) setHistoryOpen(false); openJob(el.dataset.id); };
+    el.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.click(); } };
+  });
 }
 
 // ------------------------------------------------------------------ upload
@@ -247,6 +276,7 @@ let pollTimer = null;
 async function openJob(id, push = true) {
   if (!(await flushShareEdits())) return;
   if (!(await flushDubSelection())) return;
+  if (push && historyOpen) setHistoryOpen(false);
   if (push && location.hash !== "#/" + id) { history.pushState(null, "", "#/" + encodeURIComponent(id)); }
   if (state.jobId !== id) { state.focus = null; state.tab = null; state.filter = "attention"; state.pfilter = null; }
   state.jobId = id;
@@ -315,6 +345,92 @@ function selectedEngineProblem(j = state.job, langs = selectedDubLanguages(j)) {
 }
 function sharedVoiceEngines(langs) {
   return langs.includes("ar-ur") ? ["higgs"] : langs.some(d => d !== "ar-en") ? ["higgs", "chatterbox"] : EXPRESSIVE;
+}
+// Output has its own draft: adding a language must never reuse a re-run or creation selection.
+const addedLanguageDrafts = new Map();
+function addedLanguageDraft(j = state.job) {
+  if (!addedLanguageDrafts.has(j.id)) addedLanguageDrafts.set(j.id, { languages: [], open: false, pending: false, error: "" });
+  return addedLanguageDrafts.get(j.id);
+}
+function outputLanguageChoices(j = state.job) {
+  const current = j.direction || "ar-en", source = current.split("-")[0], existing = j.languages || [current];
+  return Object.entries(DIRS).filter(([direction]) => direction.startsWith(source + "-")).map(([direction, [, label]]) => {
+    const track = (j.publish_languages || []).find(t => t.direction === direction);
+    const ready = track ? !!track.ready : direction === current ? j.outputs.some(o => o.name.endsWith(".mp4")) : null;
+    // Older metadata may not describe another existing track. Keep it safe until its status is known.
+    const available = ready !== true && (ready === false || !existing.includes(direction));
+    return { direction, label, ready, available, existing: existing.includes(direction) };
+  });
+}
+function selectedAddedLanguages(j = state.job) {
+  const available = outputLanguageChoices(j).filter(t => t.available).map(t => t.direction);
+  return addedLanguageDraft(j).languages.filter(d => available.includes(d));
+}
+function outputLanguagePickerHtml(j, running) {
+  const draft = addedLanguageDraft(j), choices = outputLanguageChoices(j), selected = selectedAddedLanguages(j);
+  return `<div class="output-language-toolbar">${langTabsHtml(j, running, true)}
+    <button class="btn add-language-toggle" id="addOutputLanguages" aria-expanded="${draft.open}" aria-controls="outputLanguagePicker" ${running || draft.pending || !choices.some(t => t.available) ? "disabled" : ""}>＋ Add languages</button></div>
+    <div class="output-language-picker" id="outputLanguagePicker" ${draft.open ? "" : "hidden"}>
+      <fieldset id="addedLanguageFields" ${running || draft.pending ? "disabled" : ""}><legend>Add a dubbed version</legend>
+        <p class="muted">Uses this video's original ${LANG(j).src} source and the shared settings on the right. Finished languages stay unchanged.</p>
+        <div class="added-language-options">${choices.map(track => `<label class="dub-language-choice ${track.available ? "" : "unavailable"}">
+          <input type="checkbox" class="added-language" value="${track.direction}" ${selected.includes(track.direction) ? "checked" : ""} ${track.available ? "" : "disabled"}>
+          <span><b>${track.label}</b><small>${track.ready ? "Already ready" : !track.available ? "Existing track" : track.existing ? "Finish this language" : "New language"}</small></span></label>`).join("")}</div>
+        <p class="selection-issue" id="addedLanguageIssue" role="status" hidden></p>
+        <p class="selection-issue" id="addedLanguageError" role="alert" ${draft.error ? "" : "hidden"}>${esc(draft.error)}</p>
+        <div class="selection-actions"><button class="btn primary" id="createAddedLanguages" ${running || draft.pending || !selected.length ? "disabled" : ""}>${draft.pending ? "Starting selected languages…" : "Create selected languages"}</button>
+          <button class="btn" id="closeAddedLanguages" ${draft.pending ? "disabled" : ""}>Cancel</button></div>
+        <p class="muted added-language-summary" id="addedLanguageSummary">Choose the languages to add. Nothing starts until you click Create.</p>
+      </fieldset></div>`;
+}
+function refreshAddedLanguages() {
+  const button = $("#createAddedLanguages"); if (!button || state.tab !== "output" || !state.job) return;
+  const draft = addedLanguageDraft(), selected = selectedAddedLanguages();
+  const running = state.job.task && ["running", "queued"].includes(state.job.task.state);
+  const issue = selected.length ? selectedEngineProblem(state.job, selected) : "";
+  button.disabled = !!running || draft.pending || !selected.length || !!issue;
+  button.textContent = draft.pending ? "Starting selected languages…" : "Create selected languages";
+  $("#addedLanguageFields").disabled = !!running || draft.pending;
+  $("#addOutputLanguages").disabled = !!running || draft.pending || !outputLanguageChoices().some(t => t.available);
+  $("#closeAddedLanguages").disabled = draft.pending;
+  $("#addedLanguageIssue").hidden = !issue; $("#addedLanguageIssue").textContent = issue;
+  $("#addedLanguageError").hidden = !draft.error; $("#addedLanguageError").textContent = draft.error;
+  $("#addedLanguageSummary").textContent = selected.length ? `${selected.map(d => DIRS[d][1]).join(", ")} · same shared settings. Existing finished videos stay unchanged.` : "Choose the languages to add. Nothing starts until you click Create.";
+}
+function bindAddedLanguages(j) {
+  const draft = addedLanguageDraft(j), toggle = $("#addOutputLanguages"), picker = $("#outputLanguagePicker");
+  const show = open => { draft.open = open; picker.hidden = !open; toggle.setAttribute("aria-expanded", String(open)); };
+  toggle.onclick = () => { show(!draft.open); refreshAddedLanguages(); if (draft.open) $(".added-language:not(:disabled)", picker)?.focus(); };
+  $("#closeAddedLanguages").onclick = () => { show(false); toggle.focus(); };
+  $$(".added-language", picker).forEach(input => input.onchange = () => {
+    draft.languages = $$(".added-language:checked", picker).map(box => box.value); draft.error = ""; refreshAddedLanguages();
+  });
+  $("#createAddedLanguages").onclick = createAddedLanguages;
+  refreshAddedLanguages();
+}
+async function createAddedLanguages() {
+  const j = state.job, button = $("#createAddedLanguages"); if (!j || button?.disabled) return;
+  const draft = addedLanguageDraft(j); if (draft.pending) return;
+  draft.pending = true; draft.error = ""; refreshAddedLanguages();
+  try {
+    await flushEdits();
+    if (!(await flushShareEdits(j)) || !(await flushDubSelection(j))) return;
+    await loadRunOptions();
+    if (state.jobId !== j.id) return;
+    const languages = [...selectedAddedLanguages(state.job)], issue = selectedEngineProblem(state.job, languages);
+    if (!languages.length || issue) { draft.error = issue; return; }
+    clearTimeout(panelSaveTimer);
+    const config = JSON.parse(JSON.stringify(runCfg()));
+    const task = await api(`/api/jobs/${enc(j.id)}/dub-languages`, { method: "POST", json: { languages, config } });
+    draft.languages = []; draft.open = false;
+    if (state.jobId !== j.id) return;
+    state.job.task = task; state.logOpen = false; await openJob(j.id, false); schedulePoll(); loadJobs();
+  } catch (error) {
+    draft.error = "Could not start these languages: " + error.message;
+  } finally {
+    draft.pending = false;
+    if (state.jobId === j.id) refreshAddedLanguages();
+  }
 }
 const rerunSelections = new Map();
 function selectedRerunLanguages(j = state.job) {
@@ -701,6 +817,7 @@ async function renderRunPanel() {
     refreshRerunSelection();
   });
   refreshRerunSelection();
+  refreshAddedLanguages();
   const preset = $("#projectPreset", el); if (preset) preset.onchange = () => {
     const p = state.runPresets.find(item => item.id === preset.value); if (!p) return;
     for (const [key, value] of Object.entries(p.values || {})) if (key in c) c[key] = value;
@@ -717,6 +834,7 @@ async function renderRunPanel() {
       savePanel();
       refreshDubSelection();
       refreshRerunSelection();
+      refreshAddedLanguages();
       syncOutputControls(c);
     });
   });
@@ -1178,6 +1296,7 @@ function setFocus(id, scroll = true) {
   const el = $(`.line[data-id="${id}"]`); if (el) { el.classList.add("focus"); if (scroll) el.scrollIntoView({ block: "center", behavior: "smooth" }); }
 }
 document.addEventListener("keydown", e => {
+  if (historyOpen) return;
   if (!state.job || !STEP_KEYS.includes(state.tab) || $(".drawer")) return;
   if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) { if (e.key === "Escape") document.activeElement.blur(); return; }
   const ids = (state.tab === "translate" ? visibleUnits() : stepUnits(state.tab)).map(u => u.id); if (!ids.length) return;
@@ -1356,7 +1475,7 @@ function renderOutput() {
   const vid = j.outputs.find(o => o.name.endsWith(".mp4"));
   const pc = runCfg();       // the same settings as the Experiment panel: one place, not two
   const running = j.task && ["running", "queued"].includes(j.task.state);
-  $("#tabBody").innerHTML = `<section class="output-language-switch"><div><span class="eyebrow">Play a finished version</span><h3>Output language</h3></div>${langTabsHtml(j, running, true)}</section><div class="outgrid">
+  $("#tabBody").innerHTML = `<section class="output-language-switch"><div><span class="eyebrow">Play a finished version</span><h3>Output language</h3></div>${outputLanguagePickerHtml(j, running)}</section><div class="outgrid">
     <div>${vid ? `<video id="outVid" src="${esc(vid.url)}?v=${Date.now()}" controls playsinline></video>
         <div style="display:flex;gap:8px;margin-top:10px"><button class="btn sm" id="cmpOrig">Compare with original</button></div>`
       : `<div class="card panel"><h3>No finished video yet</h3><p class="muted">Open Review, then Dub to create the video.</p></div>`}</div>
@@ -1414,6 +1533,7 @@ function renderOutput() {
         <div class="hint">Re-render keeps the voices and only redoes subtitles, the caption cover and the mix (about 10 s).</div>
       </div></div></details>
     </div></div>`;
+  bindAddedLanguages(j);
   $$("[data-copy]").forEach(b => b.onclick = async () => {
     const box = $("#" + b.dataset.copy); if (!box.value.trim()) return;
     try { await navigator.clipboard.writeText(box.value); }
@@ -1666,6 +1786,10 @@ async function saveSettings(notify) {
 }
 
 // ------------------------------------------------------------------ boot
+$("#historyBtn").onclick = () => setHistoryOpen(!historyOpen);
+$("#closeHistory").onclick = $("#historyBackdrop").onclick = () => setHistoryOpen(false);
+document.addEventListener("keydown", historyKeydown);
+window.matchMedia("(max-width: 1100px)").addEventListener("change", e => { if (!e.matches && historyOpen) setHistoryOpen(false); });
 window.addEventListener("unhandledrejection", e => toast("Something went wrong: " + (e.reason?.message || e.reason), true));
 window.addEventListener("error", e => toast("Something went wrong: " + e.message, true));
 $("#settingsBtn").onclick = () => openSettings();

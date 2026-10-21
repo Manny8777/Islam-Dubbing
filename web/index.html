@@ -12,12 +12,14 @@
   <header class="top">
     <a class="brand" href="#/"><div class="logo">ع</div>DeenDub Studio <small>Local workspace</small></a>
     <div class="pills" id="pills"></div>
+    <button class="btn history-toggle" id="historyBtn" aria-expanded="false" aria-controls="historySidebar">History</button>
     <button class="btn ghost" id="themeBtn" title="Light / dark">◐</button>
     <button class="btn" id="setupBtn" title="Check that everything is installed"><i class="dot"></i>Setup</button>
     <button class="btn" id="settingsBtn">⚙ Settings</button>
   </header>
 
-  <aside class="side">
+  <aside class="side" id="historySidebar" aria-label="Project history">
+    <div class="history-drawer-heading"><h2>Project history</h2><button class="btn sm" id="closeHistory" aria-label="Close history">✕</button></div>
     <div class="drop" id="sideDrop"><b>＋ New dub</b><span class="muted">Drop videos or click to choose</span></div>
     <label class="side-language" for="sideDir">Source language</label>
     <select class="dirpick" id="sideDir" title="Language spoken in the new video">
@@ -30,6 +32,7 @@
   <main id="main"></main>
 </div>
 
+<button class="history-backdrop" id="historyBackdrop" aria-label="Close history" tabindex="-1" hidden></button>
 <input type="file" id="fileInput" accept="video/*,.mkv,.mov,.mp4,.webm" class="hidden" multiple>
 <div class="toasts" id="toasts"></div>
 <div id="drawerRoot"></div>

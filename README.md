@@ -6,6 +6,8 @@ Add a video, choose the shared general settings in the right sidebar, tick the t
 
 On **Output**, switch the preview with the language tabs. Under **Re-run languages** in the sidebar, tick only the versions you want to change, then use **Re-voice selected**, **Re-render selected**, **Re-run selected**, or a custom stage range. For example, selecting French alone leaves the English rendition unchanged. Earlier finished runs remain in History.
 
+To extend an older project, open **History**, choose the video, then select **Output → Add languages**. Tick the missing languages and click **Create selected languages**. Existing finished versions are marked **Already ready** and cannot be selected in this picker. Older single-language projects reuse their original video and source transcript; language tracks are added in the same project when needed. No bulk migration, file moving, or duplicate upload is required. **History** is also available as a button on smaller screens.
+
 Choose one compatible speaker engine for all checked languages. Higgs Audio 3 supports every offered language; Chatterbox is an alternative for French, Spanish and Portuguese but does not support Urdu. An incompatible selection is rejected before generation, without silently changing your preset. Urdu uses right-to-left captions and the installed Mehr Nastaliq font. Translation and pronunciation still need human review before publishing.
 
 ## Publish to DeenDub

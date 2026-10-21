@@ -197,6 +197,24 @@ class BatchLanguagesTests(unittest.TestCase):
         data = deendub.language_snapshots(self.job.data)[direction]
         return copy.deepcopy({key: data.get(key) for key in tracks.TRACK_KEYS})
 
+    def legacy_finished(self, with_history=True, backslash=False):
+        """Old disk format: one top-level English dub, no language/track metadata."""
+        self.prepared()
+        self.job.data.pop("direction")
+        self.job.data.pop("base_units")
+        output = "output\\dubbed_burned.mp4" if backslash else "output/dubbed_burned.mp4"
+        self.job.path(output).write_bytes(b"unchanged legacy English video")
+        self.job.path("tts/legacy.wav").write_bytes(b"unchanged legacy English speech")
+        self.job.units[0].update(en="Reviewed legacy English translation", say="Reviewed pronunciation",
+                                 tts={"wav": "tts/legacy.wav"}, place=0, dub_end=10, speedup=1)
+        self.job.data.update(outputs=[output], stage="done", translation_model="legacy-model",
+                             share={"title": "Legacy English title", "description": "Legacy description"},
+                             flex_plan=[{"a": 0, "b": 10, "f": 1, "hold": 0}])
+        if with_history:
+            record = runs.ensure_base(self.job, self.settings)
+            record.pop("direction", None)  # observed in older on-disk run records
+        self.events.clear()
+
     def test_selection_rejects_empty_invalid_and_mixed_source_languages(self):
         for value in ([], None, "ar-en", ["ar-xx"], ["ar-en", "en-ar"], [1], [{}]):
             with self.subTest(value=value), self.assertRaises(HttpError) as caught:
@@ -505,6 +523,46 @@ class BatchLanguagesTests(unittest.TestCase):
         self.context["rerun_language_dubs"]("job", {"languages": ["ar-fr"], "config": {"keep_dhikr": False},
                                                     "kind": "translate", "through": "voice"})
         handler.assert_called_once_with("job", ["ar-fr"], {"keep_dhikr": False}, kind="translate", through="voice")
+
+    def test_legacy_project_adds_spanish_and_urdu_without_new_project_or_changing_english(self):
+        self.legacy_finished()
+        english = self.language_state("ar-en")
+        history = copy.deepcopy(self.job.data["runs"])
+        original_project = self.job
+        original_directory = self.job.dir
+        self.assertNotIn("direction", self.job.data)
+        self.assertNotIn("tracks", self.job.data)
+        self.assertNotIn("base_units", self.job.data)
+        result = self.start(["ar-es", "ar-ur"])
+        self.execute()
+        self.assertIs(self.job, original_project)
+        self.assertEqual(self.job.dir, original_directory)
+        self.assertEqual(result["job"], "job")
+        self.assertEqual(len(self.queued), 1)
+        self.assertEqual([event[1] for event in self.events if event[0] == "translate"], ["ar-es", "ar-ur"])
+        self.assertEqual([event[1] for event in self.events if event[0] == "dub"], ["ar-es", "ar-ur"])
+        self.assertFalse(any(event[0] in ("download", "transcribe", "proofread") for event in self.events))
+        self.assertEqual(self.language_state("ar-en"), english)
+        self.assertEqual((self.job.dir / english["outputs"][0]).read_bytes(), b"unchanged legacy English video")
+        self.assertEqual((self.job.dir / "tts/legacy.wav").read_bytes(), b"unchanged legacy English speech")
+        self.assertEqual(self.job.data["runs"][:len(history)], history)
+        self.assertEqual(self.job.data["base_units"][0]["ar"], english["units"][0]["ar"])
+        self.assertEqual(self.job.data["base_units"][0]["en"], "")
+        self.assertNotIn("tts", self.job.data["base_units"][0])
+        self.assertNotIn("say", self.job.data["base_units"][0])
+
+    def test_legacy_windows_paths_and_no_history_remain_usable_after_adding_language(self):
+        self.legacy_finished(with_history=False, backslash=True)
+        english = self.language_state("ar-en")
+        self.start(["ar-es"])
+        self.execute()
+        self.assertEqual(self.language_state("ar-en"), english)
+        self.assertFalse(any(event[0] in ("transcribe", "proofread") for event in self.events))
+        tracks.switch(self.job, "ar-en")
+        self.assertEqual(self.job.data["outputs"], ["output\\dubbed_burned.mp4"])
+        self.assertEqual(self.job.data["share"], english["share"])
+        self.assertEqual((self.job.dir / self.job.data["outputs"][0]).read_bytes(), b"unchanged legacy English video")
+        self.assertEqual([record["direction"] for record in self.job.data["runs"]], ["ar-es"])
 
 
 if __name__ == "__main__":
