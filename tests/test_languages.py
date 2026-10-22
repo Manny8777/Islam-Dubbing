@@ -30,7 +30,7 @@ class Job:
 
 class LanguageRoutingTests(unittest.TestCase):
     def test_catalog_and_brazilian_default(self):
-        self.assertEqual(set(languages.DIRECTIONS), {"ar-en", "en-ar", "ar-fr", "ar-es", "ar-ur", "ar-pt", "ar-de", "ar-zh"})
+        self.assertEqual(set(languages.DIRECTIONS), {"ar-en", "en-ar", "ar-fr", "ar-es", "ar-ur", "ar-pt", "ar-de", "ar-zh", "ar-bs"})
         self.assertTrue(languages.direction_info("ar-ur")["target_rtl"])
         self.assertEqual(languages.direction_info("ar-pt")["locale"], "pt-BR")
         self.assertEqual(languages.LANGUAGES["ur"]["voice_engines"], ["higgs"])

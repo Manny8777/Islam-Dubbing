@@ -300,15 +300,20 @@ async def lang(request: Request):
                 models["lang"] = WhisperModel(LANG_MODEL, device="cpu", compute_type="int8", download_root=WHISPER_CACHE)
             # language=xx: transcribe as that language (checking a French take says its words), else guess
             # (a Simplified-Chinese prompt: Whisper otherwise writes Mandarin in Traditional characters at random)
-            segs, info = models["lang"].transcribe(path, beam_size=1, without_timestamps=True,
+            want_words = str(args.get("word_timestamps", "")).lower() == "true"     # where each word is said
+            segs, info = models["lang"].transcribe(path, beam_size=1, without_timestamps=not want_words,
+                                                   word_timestamps=want_words,
                                                    language=(args.get("language") or None),
                                                    initial_prompt="以下是普通话的句子。" if args.get("language") == "zh" else None)
+            segs = list(segs)
             text = " ".join(s.text for s in segs).strip()        # what is actually said, in its own script
+            words = [[round(w.start, 2), round(w.end, 2), w.word.strip()] for s in segs for w in (s.words or [])]
     finally:
         os.remove(path)
     arabic = len(re.findall(r"[؀-ۿ]", text))
     latin = len(re.findall(r"[A-Za-z]", text))
     return {"language": info.language, "probability": round(float(info.language_probability), 3), "text": text,
+            "words": words,
             "arabic_share": round(arabic / (arabic + latin), 3) if arabic + latin else None}
 
 

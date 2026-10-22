@@ -141,8 +141,8 @@ function setNewDir(d) { try { localStorage.setItem(DIR_KEY, d); } catch {} $$(".
 // Dub directions: source -> target. A video is one project with a track per target language.
 const DIRS = { "ar-en": ["Arabic", "English"], "ar-fr": ["Arabic", "French"], "ar-es": ["Arabic", "Spanish"],
   "ar-ur": ["Arabic", "Urdu"], "ar-pt": ["Arabic", "Portuguese"], "ar-de": ["Arabic", "German"],
-  "ar-zh": ["Arabic", "Chinese"], "en-ar": ["English", "Arabic"] };
-const SHORT = { English: "EN", French: "FR", Arabic: "AR", Spanish: "ES", Urdu: "UR", Portuguese: "PT", German: "DE", Chinese: "ZH" };
+  "ar-zh": ["Arabic", "Chinese"], "ar-bs": ["Arabic", "Bosnian"], "en-ar": ["English", "Arabic"] };
+const SHORT = { English: "EN", French: "FR", Arabic: "AR", Spanish: "ES", Urdu: "UR", Portuguese: "PT", German: "DE", Chinese: "ZH", Bosnian: "BS" };
 // Labels and text direction for the open video: the line's "ar" field is the source, "en" the dub, either way.
 function LANG(j = state.job) {
   const [src, tgt] = DIRS[j?.direction] || DIRS["ar-en"];
@@ -677,7 +677,7 @@ function runCfg() {
   }
   // Keep the object identity used by Output controls while defaults load asynchronously.
   for (const [key, value] of Object.entries(state.runOpts?.defaults || {})) if (!(key in state.panelCfg)) state.panelCfg[key] = JSON.parse(JSON.stringify(value));
-  for (const key of ["ar", "fr", "es", "ur", "pt", "de", "zh"]) delete state.panelCfg[`${key}_voice_engine`];
+  for (const key of ["ar", "fr", "es", "ur", "pt", "de", "zh", "bs"]) delete state.panelCfg[`${key}_voice_engine`];
   for (const voice of Object.values(state.panelCfg.voices || {})) delete voice.lang;
   return state.panelCfg;
 }
@@ -1097,7 +1097,7 @@ function renderReview() {
         </div>
         <span class="sp"></span>
         ${j.units.some(u => u.suggest.length) ? `<button class="btn sm" id="acceptAll" title="Apply every Arabic suggestion and re-translate those lines">✓ Accept all Arabic fixes</button>` : ""}
-        ${j.units.some(u => u.warnings.some(w => /^(English|French|Spanish|Urdu|Portuguese|German|Chinese|Arabic) long/.test(w))) ? `<button class="btn sm" id="shortenAll">✂ Shorten all long lines</button>` : ""}
+        ${j.units.some(u => u.warnings.some(w => /^(English|French|Spanish|Urdu|Portuguese|German|Chinese|Bosnian|Arabic) long/.test(w))) ? `<button class="btn sm" id="shortenAll">✂ Shorten all long lines</button>` : ""}
       </div>
       <div class="lines" id="lines">${visibleUnits().map(u => lineHtml(u, speakers)).join("")}</div>
     </div></div>`;
@@ -1116,7 +1116,7 @@ function warnHtml(u, w) {
   if (m) text = `Possibly misheard: <bdi class="arq del" dir="rtl">${esc(m[1])}</bdi> <span class="faint">probably</span> <bdi class="arq" dir="rtl">${esc(m[2])}</bdi>`;
   let fix = "";
   if (w.startsWith("Possible mishearing")) fix = `<button class="btn sm" data-op="accept">Use suggested Arabic</button>`;
-  else if (/^(English|French|Spanish|Urdu|Portuguese|German|Chinese|Arabic) long/.test(w)) fix = `<button class="btn sm" data-op="shorten">Shorten</button>`;
+  else if (/^(English|French|Spanish|Urdu|Portuguese|German|Chinese|Bosnian|Arabic) long/.test(w)) fix = `<button class="btn sm" data-op="shorten">Shorten</button>`;
   else if (w.startsWith("term «") || w.includes("negation") || w.includes("NEGATION") || w.includes("إياك")) fix = `<button class="btn sm" data-op="retranslate">Re-translate</button>`;
   else if (w.startsWith("second model")) fix = u.en_alt ? `<button class="btn sm" data-op="use-alt">Use 2nd model's</button>` : "";
   return `<div class="w ${crit ? "crit" : ""}"><span class="wi">${crit ? "●" : "▲"}</span><span class="wt">${text}</span>${fix}</div>`;

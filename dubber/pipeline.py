@@ -298,6 +298,7 @@ def transcribe(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     job.save()
     log(f"{s.whisper_model}: {len(r['segments'])} segments -> {len(job.units)} lines "
         f"({r.get('processing_seconds', '?')} s, language {r.get('language')})")
+    warm_voices(job, s, log)
 
 
 def retranscribe_line(job: Job, s: Settings, line_id, model):
@@ -337,6 +338,35 @@ Return ONLY a JSON object mapping segment number to label, e.g. {"1": "S2", "2":
 def is_local(model):
     """A model served on this PC (llama-swap), as opposed to Claude / Gemini, which use no GPU here."""
     return not (ChatLLM.is_claude(model) or ChatLLM.is_google(model))
+
+
+def warm_voices(job: Job, s: Settings, log=print):
+    """Right after Transcribe, start the voice engines in the background and load Higgs's model with one short
+    throwaway line, so voicing starts at once instead of waiting for them (server start + model load on line 1).
+    Proofread and Translate only wait on Claude / Gemini meanwhile, and Higgs fits beside the recogniser (13.7 GB).
+    Skipped when no speaker uses Higgs, or a local proofread / translation model will need the GPU first."""
+    import threading
+    engines_used = {(v or {}).get("engine") for v in (s.voices or {}).values()}
+    if "higgs" not in engines_used or is_local(s.llm_model) or is_local(s.proof_model or s.llm_model):
+        return
+    from . import engines
+
+    def run():
+        try:
+            engines.make_room_for("higgs", s.speech_url)
+            url = engines.ensure_sidecar("higgs", s)
+            ref = job.path("work", "warmup_ref.wav")
+            p = next((x for x in job.data.get("pieces") or [] if x["end"] - x["start"] >= 2), None)
+            a, b = (p["start"], min(p["end"], p["start"] + 6)) if p else (0.0, 4.0)
+            sf.write(ref, original_slice(job, a, b), SR)
+            _higgs(url, "Peace be upon you.", ref, (p or {}).get("text", ""), 1, tries=1)     # loads the model
+            ref.unlink(missing_ok=True)
+            engines.ensure_sidecar("chatterbox", s)          # the voice-match check runs there (CPU)
+            log("  voice engine warmed up in the background")
+        except Exception as e:  # noqa: BLE001 - only a head start; the dub starts the engines itself if needed
+            log(f"  couldn't warm up the voice engine ({str(e)[:100]}); it starts when voicing begins")
+
+    threading.Thread(target=run, daemon=True, name="warm-voices").start()
 
 
 def gpu_for_llm(s: Settings, model, log=print):
@@ -851,6 +881,12 @@ def target_translation_prompt(target, keep_dhikr=False, style_notes=""):
               "their usual Chinese Muslim forms (穆罕默德, 欧麦尔, 阿伊莎, 布哈里, 穆斯林). Use Chinese punctuation. The "
               "optional say field must contain the same Chinese words."
               if target == "zh" else
+              "Write Bosnian in the Latin script, ijekavian, as Bosniak Muslims speak it. Use the established "
+              "Bosnian Islamic terms: Allah, Poslanik / Allahov Poslanik, s.a.v.s. after the Prophet's name, r.a. "
+              "after a Companion's, Kur'an, hadis, sunnet, dova, zikr, namaz, abdest, ezan, džamija. Names take their "
+              "usual Bosnian forms (Muhammed, Omer, Aiša, Ebu Bekr, Buhari, Muslim). The optional say field must keep "
+              "the same Bosnian words."
+              if target == "bs" else
               "Use normal target-language spelling and accents. Preserve Allah and Islamic practice terms such as "
               "dhikr, salah, hadith, Sunnah and dua when that is what the speaker says; do not flatten dhikr into "
               "ordinary remembering. Ordinary remembering stays the ordinary verb in the target language. Use "
@@ -1463,7 +1499,12 @@ TONE_SCRIPT = pathlib.Path(__file__).resolve().parent.parent / "services" / "des
 
 
 def tone_ready(s: Settings):
-    return s.tone_from_audio and (pathlib.Path(s.moss_dir) / ".venv" / "Scripts" / "python.exe").exists()
+    """MOSS-Audio runs only when its result is used: the heard tone directs Breeze voices and nothing else (Higgs
+    copies the delivery from the speaker's own audio). Without a Breeze speaker both listening passes are skipped,
+    saving 30-90 s on a video's first language."""
+    uses_breeze = any((v or {}).get("engine") == "breeze" for v in (s.voices or {}).values())
+    return (s.tone_from_audio and uses_breeze
+            and (pathlib.Path(s.moss_dir) / ".venv" / "Scripts" / "python.exe").exists())
 
 
 def _listen(job: Job, s: Settings, spans, log):
@@ -2082,6 +2123,59 @@ def letters_said(expected, heard):
     return difflib.SequenceMatcher(None, e, h).ratio() if h else 0.0
 
 
+RUN_ON_S = 2.0          # a take with this much voice after its line's last words keeps talking: cut there
+RUN_ON_WORDS = 2        # ... or with this many words heard after a pause that aren't in the line
+RUN_ON_PAUSE_S = 0.5    # (a mishearing of the last words follows on at once; an echo or babble comes after a pause)
+RUN_ON_KEEP_S = 0.35    # ... keeping this much after the last word
+RUN_ON_LANGS = ("en", "fr", "es", "pt", "de", "bs")     # Latin-script words the checker's timings can be matched on
+
+
+def _latin(w):
+    import unicodedata
+    w = "".join(c for c in unicodedata.normalize("NFKD", w.lower()) if not unicodedata.combining(c))
+    return re.sub(r"[^a-z]", "", w)
+
+
+def run_on_cut(wav_bytes, expected, words):
+    """Where to cut a take that keeps talking after its line (Higgs sometimes runs on into babble, carried by the
+    speaker's Arabic sample: job 20261019-232624-3 line 2, 6 s of "Sayyid al-Raka…" after "…Allah loves you").
+    words: the checker's [(start, end, word)]. None when the take stops with its line or the last words aren't
+    found. Calibrated on 215 English takes: 2 s or more of voice after the line, or 2+ words after a pause that
+    aren't in the line, flagged 4, all real faults: babble, the line's last Arabic word echoed («لماذا» x4, job
+    20261019-232631 line 2), part of the line said again, a take of the wrong line. Mishearings of the last words
+    ("All-Wise" heard as "always") follow on without a pause and are left alone."""
+    tail_words = [_latin(x) for x in spoken(expected).split() if len(_latin(x)) >= 2][-3:]
+    if not tail_words or not words:
+        return None
+    end = next((e for s_, e, w in reversed(words) if _latin(w)[:4] in {t[:4] for t in tail_words}), None)
+    if end is None:
+        return None
+    in_line = {w[:4] for w in (_latin(x) for x in spoken(expected).split()) if w}
+    extra = [w for s_, e_, w in words if s_ >= end + RUN_ON_PAUSE_S and _latin(w) and _latin(w)[:4] not in in_line]
+    if len(extra) >= RUN_ON_WORDS:
+        return end + RUN_ON_KEEP_S
+    y, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+    y = y.mean(axis=1) if y.ndim > 1 else y
+    hop = int(0.02 * sr)
+    db = 20 * np.log10(np.array([np.sqrt(np.mean(y[i:i + hop] ** 2) + 1e-12) for i in range(0, len(y) - hop, hop)]) + 1e-12)
+    if not len(db):
+        return None
+    gate = max(-45.0, float(np.percentile(db, 90)) - 25)
+    voiced_after = float((db[int(end / 0.02):] > gate).sum()) * 0.02
+    return end + RUN_ON_KEEP_S if voiced_after >= RUN_ON_S else None
+
+
+def _cut_wav(wav_bytes, at):
+    y, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+    y = y[:int(at * sr)].copy()
+    fade = min(len(y), int(0.08 * sr))
+    if fade:
+        y[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)[:, None] if y.ndim > 1 else np.linspace(1, 0, fade, dtype=np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, y, sr, format="WAV", subtype="FLOAT")
+    return buf.getvalue()
+
+
 class Voicer:
     """Voices lines with IndexTTS / Chatterbox / Breeze, preparing each speaker's voice sample once.
 
@@ -2256,6 +2350,11 @@ class Voicer:
                 self.log(f"  line {u['id']}: take {k + 1} did not pass the "
                          f"{LANGUAGES[v.get('lang') or 'en']['name']} speech check; {action}")
                 continue
+            if check_lang and (v.get("lang") or "en") in RUN_ON_LANGS:
+                cut = self.run_on(wav, v.get("lang") or "en", text or self.text_for(u, v)[0])
+                if cut:
+                    self.log(f"  line {u['id']}: take {k + 1} kept talking after the line; cut at {cut:.1f}s")
+                    wav = last = _cut_wav(wav, cut)
             tones = steady_tones(wav)
             if tones:
                 self.log(f"  line {u['id']}: take {k + 1} has a steady whine at {tones} Hz; voicing it again")
@@ -2284,6 +2383,17 @@ class Voicer:
             return least[1] if least else last
         self.last_sim = best[0]
         return best[1]
+
+    def run_on(self, wav_bytes, lang, expected):
+        """Where to cut the take if it keeps talking after its line (run_on_cut), else None. Never fails a dub."""
+        tmp = self.job.path("work", "runon_check.wav")
+        tmp.write_bytes(wav_bytes)
+        try:
+            return run_on_cut(wav_bytes, expected, self.sw.heard_words(tmp, lang))
+        except Exception:  # noqa: BLE001 - a safeguard: an older speech engine or a checker hiccup
+            return None
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def right_language(self, wav_bytes, lang, expected=""):
         """The take is in the dub's language: English (no more than 25% Arabic letters heard), Arabic, or another

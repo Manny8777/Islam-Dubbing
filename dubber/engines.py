@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -97,7 +98,17 @@ def higgs_installed(s: Settings):
     return (d / "bin" / "audiocpp_server.exe").exists() and (d / s.higgs_model).exists()
 
 
+# Engines can be started from the dub and, a step earlier, from the background warm-up (pipeline.warm_voices):
+# one start at a time, so the same server is never launched twice.
+_start_lock = threading.RLock()
+
+
 def ensure_higgs(s: Settings, wait=120):
+    with _start_lock:
+        return _ensure_higgs(s, wait)
+
+
+def _ensure_higgs(s: Settings, wait=120):
     """Start audio.cpp's server with Higgs Audio 3 (loaded on the first line, kept warm); returns its URL."""
     global _higgs
     url = f"http://127.0.0.1:{HIGGS_PORT}"
@@ -129,6 +140,11 @@ def ensure_higgs(s: Settings, wait=120):
 
 
 def ensure_sidecar(engine, s: Settings, wait=180):
+    with _start_lock:
+        return _ensure_sidecar(engine, s, wait)
+
+
+def _ensure_sidecar(engine, s: Settings, wait=180):
     """Start the engine's server if it isn't answering; returns its URL."""
     if engine == "higgs":
         return ensure_higgs(s)

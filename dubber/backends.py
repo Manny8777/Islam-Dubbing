@@ -54,6 +54,14 @@ class SpeechWorker:
         r.raise_for_status()
         return r.json().get("text") or ""
 
+    def heard_words(self, audio_path, language):
+        """[(start, end, word)] the engine's small CPU Whisper hears, transcribed as `language`."""
+        with open(audio_path, "rb") as f:
+            r = requests.post(f"{self.url}/lang", data={"language": language, "word_timestamps": "true"},
+                              files={"file": f}, timeout=120)
+        r.raise_for_status()
+        return [tuple(w) for w in r.json().get("words") or []]
+
     def transcribe_text(self, audio_path, language="en"):
         with open(audio_path, "rb") as f:
             r = requests.post(f"{self.url}/asr", data={"language": language, "response_format": "text",

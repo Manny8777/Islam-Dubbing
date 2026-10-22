@@ -15,6 +15,8 @@ NEGATIONS = {
     "pt": re.compile(r"\b(?:não|nunca|jamais|nem|nenhum|nenhuma|ninguém|nada|sem|evite|evitem)\b", re.I),
     "ur": re.compile(r"(?:^|\s)(?:نہیں|نہ|مت|ہرگز)(?=\s|$|[،,.؟?!۔])"),
     "de": re.compile(r"\b(?:nicht|nie|niemals|kein|keine|keinen|keinem|keiner|keines|nichts|niemand|weder|ohne|hüte|hütet)\b", re.I),
+    "bs": re.compile(r"\b(?:ne|nije|nisu|nisam|nema|nemoj|nemojte|nikad|nikada|niko|nitko|ništa|nijedan|nijedna|"
+                     r"nikakav|nikakva|ni|bez|čuvaj|čuvajte)\b", re.I),
     # 不 / 没 except where they make "but", "not only", "regardless", "constantly"
     "zh": re.compile(r"(?:不(?!过|仅|但|论|管|断|久|少|同|如)|没有|没|别|勿|莫|切勿|绝不|未)"),
 }
@@ -26,6 +28,7 @@ WARNINGS = {
     "ur": r"خبردار|بچ|احتیاط|نہیں|نہ|مت|ہرگز",
     "de": r"hüte|hütet|vermeide|niemals|nicht|nie|vorsicht",
     "zh": r"切勿|千万不要|不要|别|小心|谨防|绝不",
+    "bs": r"čuvaj|pazi|nemoj|nikad|nikada|izbjegava|ne smi",
     "ar": r"إياك|إياكم|لا|احذر|تجنب",
 }
 CHARS_PER_SECOND = 17   # comfortable English speech rate for TTS, before speed-up
