@@ -90,6 +90,12 @@ def sidecar_installed(engine, s: Settings):
 
 
 HIGGS_PORT = 49175
+
+
+def running(engine):
+    """Whether the engine's server is already up (no start needed)."""
+    port = HIGGS_PORT if engine == "higgs" else SIDECARS.get(engine)
+    return bool(port) and _alive(f"http://127.0.0.1:{port}")
 _higgs = None
 
 

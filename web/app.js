@@ -1028,8 +1028,9 @@ function stepLineHtml(u, step, speakers) {
       ${u.proof_note ? `<div class="alt"><span class="lbl">Model's note</span><span style="flex:1" dir="auto">${esc(u.proof_note)}</span></div>` : ""}`;
     tools = `${u.splittable ? `<button class="btn sm ghost" data-op="split">✂ Split</button>` : ""}<button class="btn sm ghost" data-op="merge">⤓ Merge with next</button>`;
   } else {
+    const origBtn = `<button class="btn sm ghost" data-op="original" title="Play the original audio for this line instead of a dubbed voice (a sung poem, a clip, a nasheed), in every language. Re-dub to apply.">${u.use_original ? "🔊 Playing the original · use a voice" : "▶ Play the original here"}</button>`;
     body = `<div class="lbody"><div><label>Before · what the voice reads</label><div class="entext" dir="${LANG().td}">${esc(u.say || u.en || "")}</div></div>
-      <div><label>After · voiced</label><div class="entext">${u.tts ? `<button class="btn sm" data-op="playdub">🔊 Play the dubbed line</button>
+      <div><label>After · voiced</label><div class="entext">${origBtn}${u.tts ? `<button class="btn sm" data-op="playdub">🔊 Play the dubbed line</button>
           <button class="btn sm ghost" data-op="revoice" title="Voice only this line again (new take, checked against the speaker's voice). Re-render afterwards to put it in the video.">↻ Re-voice this line</button>
           ${u.sim != null ? `<div class="${u.sim < VOICE_MATCH_MIN ? "" : "faint"}" style="margin-top:6px${u.sim < VOICE_MATCH_MIN ? ";color:var(--warn,#e0a040)" : ""}" title="How much the take sounds like the speaker (0-1). Good clones score about 0.8-0.9.">Voice match ${(+u.sim).toFixed(2)}${u.sim < VOICE_MATCH_MIN ? " · may not sound like the speaker" : ""}</div>` : ""}` : `<span class="faint">Not voiced yet: run step 4.</span>`}
         ${u.speedup && u.speedup > 1.01 ? `<div class="faint" style="margin-top:6px">Sped up ×${(+u.speedup).toFixed(2)} to fit</div>` : ""}
@@ -1225,6 +1226,11 @@ async function lineAction(op, id, btn, el) {
   const u = state.job.units.find(x => x.id === id);
   if (op === "play") return playLine(u);
   if (op === "playdub") { audio.src = u.tts; audio.play(); return; }
+  if (op === "original") {
+    const j = await act(() => api(`/api/jobs/${enc(state.jobId)}/lines/${id}/original`, { method: "POST", json: { on: !u.use_original } }));
+    if (j) { state.job = j; renderReview(); toast(u.use_original ? `Line ${id} goes back to a dubbed voice.` : `Line ${id} plays the original audio, in every language. Re-dub to apply.`); }
+    return;
+  }
   if (op === "revoice") {
     await flushEdits();
     const label = btn.textContent; btn.disabled = true; btn.innerHTML = `<span class="spin"></span> voicing…`;

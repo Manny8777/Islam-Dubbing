@@ -225,6 +225,7 @@ def job_full(job: Job):
             "splittable": len(u.get("segs") or []) > 1,
             "tts": (f"/files/{job.dir.name}/{u['tts']['wav'].replace(chr(92), '/')}" if u.get("tts") else None),
             "place": u.get("place"), "speedup": u.get("speedup"), "sim": (u.get("tts") or {}).get("sim"), "ar_alts": u.get("ar_alts") or [], "tone": u.get("tone"),
+            "use_original": bool(u.get("use_original")),
             "say": u.get("say") if u.get("say") and u.get("say_for") == u["en"] and u.get("say") != u["en"] and pipeline.say_matches(u["en"], u["say"]) else None,
         } for u in job.units],
     })
@@ -803,6 +804,34 @@ def merge(job_id: str, body: dict = Body(...)):
     except (ValueError, StopIteration) as e:
         raise HTTPException(400, str(e) or "no such line")
     recheck(job)
+    return job_full(job)
+
+
+@app.post("/api/jobs/{job_id}/lines/{uid}/original")
+def toggle_original(job_id: str, uid: int, body: dict = Body(default={})):
+    """Play the original audio for this line instead of a dubbed voice (a sung poem, a clip, a nasheed), in every
+    language: the line's time span is flagged in the open language, every other language, and the shared source
+    lines that new languages start from. Takes effect at the next Dub step (Re-dub / Re-run)."""
+    job = get_job(job_id)
+    t = tasks.get(job_id)
+    if t and t.state in ("queued", "running"):
+        raise HTTPException(409, "This video is running; wait for it to finish first.")
+    u = next((x for x in job.units if x["id"] == uid), None)
+    if not u:
+        raise HTTPException(404, "No such line.")
+    on = bool(body.get("on", not u.get("use_original")))
+    a, b = u["start"], u["end"]
+    lists = [job.units, job.data.get("base_units") or []] + [tr.get("units") or [] for tr in (job.data.get("tracks") or {}).values()]
+    for units in lists:
+        for x in units:
+            overlap = min(b, x["end"]) - max(a, x["start"])
+            if overlap > 0.5 * max(0.05, x["end"] - x["start"]):      # mostly inside this line's time
+                if on:
+                    x["use_original"] = True
+                else:
+                    x.pop("use_original", None)
+                x["tts"] = None if units is not lists[1] else x.get("tts")
+    job.save()
     return job_full(job)
 
 

@@ -1555,7 +1555,7 @@ def hear_tone(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     log(f"  heard {len(heard)} line(s)")
 
 
-def _higgs(url, text, voice_ref, ref_text, seed, tries=4):
+def _higgs(url, text, voice_ref, ref_text, seed, tries=4, log=None):
     """Higgs Audio 3 through audio.cpp's server. Higgs now and then never ends a line (it runs to its token
     limit, or babbles far past the text), so such a take is retried with another seed."""
     import io
@@ -1573,6 +1573,8 @@ def _higgs(url, text, voice_ref, ref_text, seed, tries=4):
             if best is None or d < best[0]:
                 best = (d, r.content)
             last = "the take ran far longer than the text"
+            if log and k + 1 < tries:
+                log(f"    a take ran far longer than its text ({d:.0f} s for {words} words); voicing it again")
         else:
             last = r.text[:300]
     if best:      # every take ran long: keep the shortest rather than stop the whole dub
@@ -1580,10 +1582,10 @@ def _higgs(url, text, voice_ref, ref_text, seed, tries=4):
     raise RuntimeError(f"higgs: no good take after {tries} tries ({last})")
 
 
-def _expressive(url, engine, text, v, voice_ref, emo_ref, seed, ref_text="", instruction=""):
+def _expressive(url, engine, text, v, voice_ref, emo_ref, seed, ref_text="", instruction="", log=None):
     import requests
     if engine == "higgs":
-        return _higgs(url, text, voice_ref, ref_text, seed)
+        return _higgs(url, text, voice_ref, ref_text, seed, log=log)
     files = {"ref_audio": open(voice_ref, "rb")}
     if emo_ref:
         files["emo_audio"] = open(emo_ref, "rb")
@@ -2307,7 +2309,8 @@ class Voicer:
 
     def url(self, engine):
         if engine not in self.urls:
-            self.log(f"Starting the {engine} voice engine…")
+            if not self.engines.running(engine):        # already up (kept warm, or warmed up after Transcribe): say nothing
+                self.log(f"Starting the {engine} voice engine…")
             self.urls[engine] = self.engines.ensure_sidecar(engine, self.s)
         return self.urls[engine]
 
@@ -2473,10 +2476,10 @@ class Voicer:
         chunks = _chunks(text) if v["engine"] == "chatterbox" else [text]
         if len(chunks) == 1:
             wav = _expressive(self.voice_url(v["engine"]), v["engine"], text, v, voice_ref, emo_ref, seed,
-                              ref_text=self.ref_text, instruction=instruction)
+                              ref_text=self.ref_text, instruction=instruction, log=self.log)
         else:                  # long line: each sentence-chunk voiced on its own, joined with a short breath
             parts = [_wav_at_sr(_expressive(self.voice_url(v["engine"]), v["engine"], c, v, voice_ref, emo_ref, seed,
-                                            ref_text=self.ref_text, instruction=instruction), self.job) for c in chunks]
+                                            ref_text=self.ref_text, instruction=instruction, log=self.log), self.job) for c in chunks]
             gap = np.zeros(int(0.18 * SR), dtype=np.float32)
             buf = io.BytesIO()
             sf.write(buf, np.concatenate([x for p in parts for x in (p, gap)][:-1]), SR, format="WAV", subtype="FLOAT")
@@ -2592,12 +2595,15 @@ def synthesize(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     vo = Voicer(job, s, log)
     # Lines with no words at all (only "♫" for music or a reciter, which the recogniser writes instead of speech)
     # are not voiced. A video with nothing else has nothing to dub.
-    todo = [u for u in job.units if spoken(u["en"]) and re.search(r"[^\W\d_]", re.sub(r"\[S\d+\]", "", u.get("ar") or ""))]
+    todo = [u for u in job.units if u.get("use_original")
+            or (spoken(u["en"]) and re.search(r"[^\W\d_]", re.sub(r"\[S\d+\]", "", u.get("ar") or "")))]
     if not todo:
         raise RuntimeError("Nothing to dub: the transcript has no speech, only music or recitation (♫).")
     for k, u in enumerate(todo):
         on_stage("tts", k / max(1, len(todo)))
-        if u.get("keep_original") and s.keep_dhikr:   # dhikr: the speaker's own Arabic, exactly as said
+        if u.get("use_original") or (u.get("keep_original") and s.keep_dhikr):
+            # "Play the original here" (set by the reviewer on a line, every language), or dhikr: the speaker's own
+            # audio, exactly as it was
             # (with "Keep dhikr in the speaker's Arabic" off, such a line is voiced in English like any other: its
             # English is the meaning of the recitation)
             wav = job.path("tts", f"{u['id']:04d}_orig_{u['start']:.2f}_{u['end']:.2f}.wav")
