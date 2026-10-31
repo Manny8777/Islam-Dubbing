@@ -12,8 +12,7 @@ Contributions of every size are welcome: a bug report, a better model result, a 
   ten others: test fixes on several videos and say which ones in the pull request.
 - **Respect.** The content is religious speech. Keep sample clips, issues and discussions respectful, and never
   publish someone's lecture without the right to do so.
-- **No secrets.** Never commit `settings.json`, API keys, Hugging Face tokens or `.deendub-publish.json`. The release
-  script refuses to build when it finds one.
+- **No secrets.** Never commit `settings.json`, API keys, Hugging Face tokens or `.deendub-publish.json`. Run `python tools\make_release.py` before pushing: it scans for them.
 - Code is under the PolyForm Noncommercial License 1.0.0 (see LICENSE). By contributing you agree your contribution is
   shared under the same terms.
 

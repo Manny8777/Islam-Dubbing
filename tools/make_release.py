@@ -1,17 +1,14 @@
-"""Build the release zip from the project's code, refusing if it would ship a secret.
+"""Check the project before a public push: no API keys, tokens or private files in what git would publish.
 
-    python tools/make_release.py            # -> dist/islam-dubbing-<version>.zip
-    python tools/make_release.py --check    # scan only (CI)
+    python tools/make_release.py      # (--check is accepted too; CI runs it on every push)
 
-Takes the files git tracks plus new files git doesn't ignore (so workspace/, engines/, models/, settings.json and
-logs never go in), then checks every file for API keys and tokens. Models are downloaded by setup/install.py, so the
-zip holds only code and docs.
+Looks at the files git tracks plus new files git doesn't ignore (so workspace/, engines/, models/, settings.json and
+logs are left out by .gitignore), then checks every file for API keys and tokens. Exit code 1 when anything is found.
 """
 import pathlib
 import re
 import subprocess
 import sys
-import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FORBIDDEN = re.compile(r"(^|/)(settings\.json|settings\.backup[^/]*|\.env|[^/]*\.env|\.deendub-publish\.json|"
@@ -36,7 +33,7 @@ def scan(paths):
     problems = []
     for p in paths:
         if FORBIDDEN.search(p):
-            problems.append(f"{p}: must never be shipped")
+            problems.append(f"{p}: must never be published")
             continue
         try:
             text = (ROOT / p).read_text(encoding="utf-8", errors="ignore")
@@ -52,20 +49,9 @@ def main():
     paths = files()
     problems = scan(paths)
     if problems:
-        print("Refusing: secrets or private files found\n  " + "\n  ".join(problems))
+        print("Stop: secrets or private files found\n  " + "\n  ".join(problems))
         return 1
     print(f"{len(paths)} files, no secrets found")
-    if "--check" in sys.argv:
-        return 0
-    version = subprocess.run(["git", "describe", "--tags", "--always"], cwd=ROOT, text=True,
-                             capture_output=True).stdout.strip() or "dev"
-    dist = ROOT / "dist"
-    dist.mkdir(exist_ok=True)
-    out = dist / f"islam-dubbing-{version}.zip"
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for p in paths:
-            z.write(ROOT / p, f"islam-dubbing/{p}")
-    print(f"wrote {out.relative_to(ROOT)} ({out.stat().st_size / 2**20:.1f} MB)")
     return 0
 
 

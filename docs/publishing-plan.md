@@ -1,6 +1,6 @@
 # Plan: publishing the studio for others to run
 
-Goal: anyone can download one zip, hand `SETUP_FOR_AI_AGENT.md` to their local AI agent (or follow it by hand), and
+Goal: anyone can `git clone` the repo (or use GitHub's Download ZIP), hand `SETUP_FOR_AI_AGENT.md` to their local AI agent (or follow it by hand), and
 end up with a working studio: fully local where their hardware allows, online APIs where it doesn't. People improve it
 together on GitHub.
 
@@ -40,11 +40,11 @@ Decisions (2026-10-31)
   print or commit keys; ask the person before paid APIs or big downloads; stop and report when the doctor fails.
 - `README.md` for people: what it does, measured minimum specs, the human-review rule, licences.
 
-## Phase 3: one zip
+## Phase 3: getting the code
 
-- `tools/make_release.py` builds the zip from tracked code only (no workspace, samples, logs, settings backups,
-  DeenDub state) and refuses to build if it finds a key. Models download during setup, so the zip stays small.
-- The same zip is attached to each GitHub Release.
+- `git clone https://github.com/Manny8777/Islam-Dubbing` (or GitHub's Code -> Download ZIP). No custom release
+  zip: it duplicated GitHub's own. Releases are optional version notes.
+- `tools/make_release.py` scans the tree for keys and private files before every public push (CI runs it too).
 
 ## Phase 4: GitHub participation
 
@@ -54,7 +54,7 @@ Decisions (2026-10-31)
 
 ## Phase 5: test before announcing
 
-- Clean Windows PC on the 8 GB profile; API-only profile with no GPU; this PC from a fresh zip.
+- Clean Windows PC on the 8 GB profile; API-only profile with no GPU; this PC from a fresh clone.
 
 ## Measured requirements (this PC, 2026-10-31)
 

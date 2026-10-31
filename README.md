@@ -16,13 +16,21 @@ video ─► transcribe (Cohere) ─► who speaks (Nemotron) ─► proofread A
 
 ## Install
 
-**Easiest: let your AI agent do it.** Download the zip from
-[Releases](https://github.com/Manny8777/islam-dubbing/releases), unzip it, open the folder in your coding agent
-(Claude Code, Codex, Cursor…) and say: *"Set this up for me following SETUP_FOR_AI_AGENT.md."* It checks your
-hardware, picks a profile, guides you through any API keys and installs everything.
+Get the code:
+
+```powershell
+git clone https://github.com/Manny8777/Islam-Dubbing
+```
+
+(No git? Use **Code → Download ZIP** at the top of this page and unzip it.)
+
+**Easiest: let your AI agent set it up.** Open the folder in your coding agent (Claude Code, Codex, Cursor…) and say:
+*"Set this up for me following SETUP_FOR_AI_AGENT.md."* It checks your hardware, picks a profile, guides you through
+any API keys and installs everything.
 
 **By hand:** double-click `install.bat` (it detects your hardware and asks before downloading), then `run.bat`.
-Check the setup any time with `.venv\Scripts\python.exe setup\doctor.py`.
+Check the setup any time with `.venv\Scripts\python.exe setup\doctor.py`. Update later with `git pull`, then
+`install.bat` again.
 
 ## What your PC needs
 

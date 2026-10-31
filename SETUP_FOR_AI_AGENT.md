@@ -15,6 +15,18 @@ Python, CUDA or GPUs.
   If you can't fix it, stop and show the person the last 20 lines of the output.
 - Work only inside the project folder (the folder that contains this file).
 
+## Step 0: get the code
+
+If the person doesn't have the project folder yet:
+
+```powershell
+git clone https://github.com/Manny8777/Islam-Dubbing
+cd Islam-Dubbing
+```
+
+No git? Ask the person to download it from https://github.com/Manny8777/Islam-Dubbing (Code → Download ZIP) and unzip
+it, or install git with `winget install -e --id Git.Git`.
+
 ## Step 1: check the PC
 
 Install uv (Python manager) if `uv --version` fails:
@@ -116,7 +128,7 @@ git pull
 uv run --python 3.11 --no-project setup\install.py --profile <same profile> --yes
 ```
 
-(If they downloaded the zip instead of using git: download the new zip, unzip it over the old folder keeping
+(If they downloaded a ZIP instead of using git: download the new one, unzip it over the old folder keeping
 `settings.json`, `engines\`, `models\`, `workspace\` and `services\speech\.venv`, then run the install command.)
 
 ## If something goes wrong while dubbing
@@ -124,4 +136,4 @@ uv run --python 3.11 --no-project setup\install.py --profile <same profile> --ye
 - Logs: `workspace\_logs\` (speech.log, higgs.log, llama-swap.log, chatterbox.log).
 - "Couldn't reach" the translator: `engines\llama-swap\config.yaml` exists? Run the doctor.
 - Out of video memory on an 8 GB card: in Settings make sure **Free GPU memory between stages** is on.
-- Report problems at https://github.com/Manny8777/islam-dubbing/issues with the doctor's output (it contains no keys).
+- Report problems at https://github.com/Manny8777/Islam-Dubbing/issues with the doctor's output (it contains no keys).
