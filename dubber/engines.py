@@ -56,6 +56,20 @@ def ensure_speech(s: Settings = None, wait=90):
     return "starting"
 
 
+DENO = ROOT / "engines" / "deno" / ("deno.exe" if os.name == "nt" else "deno")    # setup/install.py
+
+
+def ytdlp_js_args():
+    """yt-dlp needs a JavaScript runtime to read YouTube pages, and looks only for deno on PATH by default: the
+    app's own deno (installed by setup/install.py), else deno on PATH, else node."""
+    import shutil
+    if DENO.exists():
+        return ["--js-runtimes", f"deno:{DENO}"]
+    if not shutil.which("deno") and shutil.which("node"):
+        return ["--js-runtimes", "node"]
+    return []
+
+
 LLAMA_SWAP_DIR = ROOT / "engines" / "llama-swap"     # setup/install.py: llama-swap + llama.cpp + config.yaml
 _llm, _llm_seen = None, 0.0
 

@@ -43,6 +43,7 @@ AUDIOCPP_CUDART = AUDIOCPP + "cudart-windows-x64-cuda12.4.zip"      # cudart, cu
 LLAMACPP_ZIP = "https://github.com/ggml-org/llama.cpp/releases/download/b10964/llama-b10964-bin-win-cuda-12.4-x64.zip"
 CUDART_ZIP = "https://github.com/ggml-org/llama.cpp/releases/download/b10964/cudart-llama-bin-win-cuda-12.4-x64.zip"
 LLAMASWAP_ZIP = "https://github.com/mostlygeek/llama-swap/releases/download/v256/llama-swap_256_windows_amd64.zip"
+DENO_ZIP = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
 HF = "https://huggingface.co"
 HIGGS = ("audio-cpp/audio.cpp-gguf", "Higgs-Audio-v3-TTS-4B-GGUF/higgs-audio-v3-tts-4b-q8_0.gguf", 4.75)
 GEMMA = ("unsloth/gemma-4-26b-a4b-it-GGUF", "gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.6)
@@ -132,9 +133,14 @@ def hf_url(repo, path):
 
 # ------------------------------------------------------------------ components
 def app_env(a):
-    step("App (Python environment)")
+    step("App (Python environment) + Deno for video downloads")
     py = make_venv(ROOT)
     pip(py, "-r", ROOT / "requirements.txt")
+    # yt-dlp needs a JavaScript runtime for YouTube; the app points it at this copy (dubber/engines.ytdlp_js_args)
+    deno = ENGINES / "deno" / ("deno.exe" if WIN else "deno")
+    if not deno.exists() and WIN:
+        z = download(DENO_ZIP, ENGINES / "_downloads" / "deno.zip", "Deno")
+        unzip(z, deno.parent)
 
 
 def ffmpeg(a):

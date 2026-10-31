@@ -489,8 +489,7 @@ def download(job_id, url, t: Task):
 def _download(job_id, url, t: Task):
     job = get_job(job_id)
     t.say(f"Downloading {url}")
-    # YouTube needs a JavaScript runtime; yt-dlp only looks for deno by default, so offer node when that's what exists.
-    js = ["--js-runtimes", "node"] if shutil.which("node") and not shutil.which("deno") else []
+    js = engines.ytdlp_js_args()           # YouTube needs a JavaScript runtime (the app's own deno, or node)
     # Only part of the video: yt-dlp fetches just that stretch; the cut is re-encoded so it starts on the exact second.
     clip = job.data.get("clip")
     part = ["--download-sections", f"*{clip[0]}-{clip[1]}", "--force-keyframes-at-cuts"] if clip else []

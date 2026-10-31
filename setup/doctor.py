@@ -72,6 +72,13 @@ def check(quick=False):
     add("App environment", py_of(ROOT).exists(), True, str(py_of(ROOT).relative_to(ROOT)))
     ff = shutil.which("ffmpeg")
     add("ffmpeg", ff, True, ff or "not on PATH (install.py installs it with winget)")
+    ok, d = imports(py_of(ROOT), ["yt_dlp", "yt_dlp_ejs"], quick)
+    deno = ENGINES / "deno" / ("deno.exe" if WIN else "deno")
+    js = "the app's Deno" if deno.exists() else "Deno" if shutil.which("deno") else "Node.js" if shutil.which("node") else ""
+    add("Video downloads (yt-dlp)", ok and js, False,
+        f"ready, YouTube through {js}" if ok and js else
+        "yt-dlp missing: run setup/install.py" if not ok else
+        "no JavaScript runtime: YouTube links may fail (setup/install.py installs Deno)")
 
     ok, d = imports(py_of(ROOT / "services" / "speech"), ["torch", "transformers", "faster_whisper"], quick)
     add("Speech engine", ok, True, d)

@@ -1542,9 +1542,8 @@ Return ONLY a JSON array, one entry per block, in order: [{"pieces": [<piece num
 def _ytdlp():
     exe = shutil.which("yt-dlp")
     cmd = [exe] if exe else [sys.executable, "-m", "yt_dlp"]
-    if shutil.which("node") and not shutil.which("deno"):
-        cmd += ["--js-runtimes", "node"]
-    return cmd
+    from . import engines
+    return cmd + engines.ytdlp_js_args()
 
 
 CAPTION_KINDS = {"creator": "the creator's captions", "auto": "the platform's automatic captions"}

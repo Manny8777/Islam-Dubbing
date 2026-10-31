@@ -4,7 +4,7 @@ python-multipart
 numpy
 soundfile
 requests
-yt-dlp
+yt-dlp[default]    # video and caption downloads; [default] adds yt-dlp-ejs, which YouTube now needs
 anthropic
 arabic-reshaper
 python-bidi
