@@ -1,0 +1,17 @@
+# Speech engine (services/speech): Cohere Transcribe (Arabic), Nemotron 3 Diarization, faster-whisper word timings.
+# PyTorch comes first from the CUDA 12.8 index (setup/install.py); these versions are the ones tested together.
+transformers==5.19.0
+accelerate==1.15.0
+huggingface-hub==1.33.0
+tokenizers==0.23.3
+sentencepiece==0.2.2
+faster-whisper==1.2.1
+ctranslate2==4.8.3
+librosa==0.11.0
+soundfile==0.14.0
+numpy==2.3.5
+fastapi==0.143.0
+uvicorn==0.54.0
+python-multipart
+nvidia-cublas-cu12; sys_platform == "win32"
+nvidia-cudnn-cu12; sys_platform == "win32"

@@ -1,4 +1,4 @@
-"""Which voices take each line's own audio into their sample (for its emotion)."""
+"""Which voices take each line's own audio into their sample (for its emotion): every engine, unless switched off."""
 import unittest
 
 from dubber import pipeline
@@ -9,12 +9,10 @@ class FollowLine(unittest.TestCase):
         self.assertTrue(pipeline.follows_line({"engine": "higgs"}))
         self.assertFalse(pipeline.follows_line({"engine": "higgs", "follow_line": False}))
 
-    def test_chatterbox_follows_only_when_chosen(self):
-        self.assertFalse(pipeline.follows_line({"engine": "chatterbox"}))
-        self.assertTrue(pipeline.follows_line({"engine": "chatterbox", "follow_line": True, "line_only": True}))
-
-    def test_other_engines_never(self):
-        self.assertFalse(pipeline.follows_line({"engine": "indextts", "follow_line": True}))
+    def test_every_engine_follows_by_default(self):
+        for engine in ("chatterbox", "indextts", "fish", "omnivoice"):
+            self.assertTrue(pipeline.follows_line({"engine": engine}), engine)
+            self.assertFalse(pipeline.follows_line({"engine": engine, "follow_line": False}), engine)
 
 
 if __name__ == "__main__":

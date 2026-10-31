@@ -391,6 +391,10 @@ class Publisher:
             fields = ("state", "progress", "message", "error", "url", "dub_id", "path", "title",
                       "description", "updated_at")
             public = {key: state[key] for key in fields if key in state}
+            try:                        # the shared app has no admin key: the page hides publishing
+                public["configured"] = bool(self._token())
+            except PublishError:
+                public["configured"] = False
             if state.get("children"):
                 public["languages"] = []
                 for child in state["children"]:

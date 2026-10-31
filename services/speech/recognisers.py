@@ -146,7 +146,7 @@ class Voxtral:
         return self.proc.batch_decode(out, skip_special_tokens=True)[0].strip()
 
 
-AUDAR_PYTHON = os.environ.get("AUDAR_PYTHON", "F:/tts-engines/audar/.venv/Scripts/python.exe")
+AUDAR_PYTHON = os.environ.get("AUDAR_PYTHON", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "engines", "audar", ".venv", "Scripts", "python.exe"))
 
 
 class Audar:

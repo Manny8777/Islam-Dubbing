@@ -33,7 +33,7 @@ class LanguageRoutingTests(unittest.TestCase):
         self.assertEqual(set(languages.DIRECTIONS), {"ar-en", "en-ar", "ar-fr", "ar-es", "ar-ur", "ar-pt", "ar-de", "ar-zh", "ar-bs"})
         self.assertTrue(languages.direction_info("ar-ur")["target_rtl"])
         self.assertEqual(languages.direction_info("ar-pt")["locale"], "pt-BR")
-        self.assertEqual(languages.LANGUAGES["ur"]["voice_engines"], ["higgs"])
+        self.assertEqual(languages.LANGUAGES["ur"]["voice_engines"], ["higgs", "omnivoice"])
         self.assertEqual(languages.LANGUAGES["pt"]["iso3"], "por")
 
     def test_all_new_targets_preserve_shared_voices_without_mutating_defaults(self):
@@ -136,6 +136,7 @@ class TranslationTests(unittest.TestCase):
         voice.right_language = Mock(return_value=False)
         voice.text_for = lambda u, v: ("اللہ کے ذکر سے سکون ملتا ہے", "")
         voice.log = lambda *args: None
+        voice.s = Settings(check_takes=True)        # the language check runs only with take checks on
         with self.assertRaisesRegex(RuntimeError, "Line 1:.*verified Urdu take after 4 attempts"):
             voice._checked({"id": 1}, 11, {"engine": "higgs", "voice": "clone", "lang": "ur"})
 

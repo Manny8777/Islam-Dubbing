@@ -39,8 +39,8 @@ class SharedPresetTests(unittest.TestCase):
         self.assertNotIn("lang", preset.voices["S1"])
 
     def test_shared_engine_intersection_and_rejection_happen_without_switching_engines(self):
-        self.assertEqual(languages.shared_voice_engines(["ar-en", "ar-fr", "ar-pt"]), ["higgs", "chatterbox"])
-        self.assertEqual(languages.shared_voice_engines(["ar-en", "ar-ur"]), ["higgs"])
+        self.assertEqual(languages.shared_voice_engines(["ar-en", "ar-fr", "ar-pt"]), ["higgs", "chatterbox", "omnivoice"])
+        self.assertEqual(languages.shared_voice_engines(["ar-en", "ar-ur"]), ["higgs", "omnivoice"])
         voices = {"S1": {"engine": "higgs"}, "S2": {"engine": "chatterbox"}}
         before = copy.deepcopy(voices)
         with self.assertRaisesRegex(ValueError, "S2: Urdu.*higgs"):

@@ -1,0 +1,5 @@
+# Background separation (services/clean_audio.py): Demucs htdemucs (MIT). PyTorch comes first from the CUDA 12.8 index.
+demucs==4.1.0
+numpy==2.4.6
+soundfile==0.14.0
+librosa==0.11.0

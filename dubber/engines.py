@@ -56,6 +56,42 @@ def ensure_speech(s: Settings = None, wait=90):
     return "starting"
 
 
+LLAMA_SWAP_DIR = ROOT / "engines" / "llama-swap"     # setup/install.py: llama-swap + llama.cpp + config.yaml
+_llm, _llm_seen = None, 0.0
+
+
+def ensure_llm(s: Settings = None, wait=60):
+    """The local translator: if the translation URL is this PC and the app's own llama-swap is installed but not
+    answering, start it (it loads each model on first use and swaps between them). Any other server (Ollama,
+    LM Studio, a llama-swap of your own) is left alone."""
+    global _llm, _llm_seen
+    s = s or Settings.load()
+    root = s.llm_url.rstrip("/").removesuffix("/v1")
+    if time.time() - _llm_seen < 30 or _alive(root):
+        _llm_seen = time.time()
+        return "running"
+    u = urllib.parse.urlparse(root)
+    exe = LLAMA_SWAP_DIR / ("llama-swap.exe" if os.name == "nt" else "llama-swap")
+    if u.hostname not in ("127.0.0.1", "localhost") or not exe.exists():
+        return "unavailable"
+    if _llm is None or _llm.poll() is not None:
+        logs = ROOT / "workspace" / "_logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        _llm = subprocess.Popen([str(exe), "-config", str(LLAMA_SWAP_DIR / "config.yaml"),
+                                 "-listen", f"127.0.0.1:{u.port or 49180}"], cwd=str(LLAMA_SWAP_DIR),
+                                stdout=open(logs / "llama-swap.log", "ab"), stderr=subprocess.STDOUT, creationflags=flags)
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        if _alive(root):
+            _llm_seen = time.time()
+            return "started"
+        if _llm.poll() is not None:
+            return "crashed"
+        time.sleep(1)
+    return "starting"
+
+
 def stop_speech():
     global _proc
     if _proc and _proc.poll() is None:

@@ -9,3 +9,4 @@ anthropic
 arabic-reshaper
 python-bidi
 ormsgpack          # Fish Audio API requests (voice sample sent as binary)
+pillow             # caption and logo images (dubber/deendub_style.py)

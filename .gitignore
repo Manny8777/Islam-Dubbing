@@ -22,3 +22,24 @@ settings.json
 *.env
 app.log
 *.log
+
+# settings backups hold API keys; personal notes, brand assets and end-card projects stay out of the public repo
+settings*.json
+!settings.example.json
+work/
+engines/
+models/
+endcard/
+endcard-wide/
+assets/deendub_watermark.png
+assets/endcard/
+assets/nasheeds/
+docs/*.jpg
+*_comparison.md
+*_review.md
+transcript_compare_*.md
+/-
+dist/
+bench/results/
+bench/work/
+services/speech/start.ps1

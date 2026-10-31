@@ -1,11 +1,21 @@
 """All user-adjustable settings, with defaults. Saved to settings.json in the project folder."""
 import json
+import os
 import pathlib
 from dataclasses import asdict, dataclass, field
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SETTINGS_FILE = ROOT / "settings.json"
 WORKSPACE = ROOT / "workspace"
+ENGINES = ROOT / "engines"          # setup/install.py puts every engine here, each with its own environment
+
+
+def _engine(*parts):
+    return (ENGINES.joinpath(*parts)).as_posix()
+
+
+def _venv_python(name):
+    return _engine(name, ".venv", *(("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")))
 
 
 VOICE_ENGINES = ("higgs", "indextts", "chatterbox", "breeze", "omnivoice", "fish")
@@ -35,7 +45,7 @@ def normalize_voices(voices):
 class Settings:
     # Services
     speech_url: str = "http://127.0.0.1:49170"      # speech worker: /asr, /tts, /unload
-    llm_url: str = "http://127.0.0.1:11434/v1"      # Ollama by default; any OpenAI-compatible endpoint works
+    llm_url: str = "http://127.0.0.1:49180/v1"      # the app's own llama-swap (engines/llama-swap); any OpenAI-compatible endpoint works
     llm_api_key: str = ""
     google_api_key: str = ""                        # Gemini via Google; "" = GEMINI_API_KEY / GOOGLE_API_KEY env variable
     anthropic_api_key: str = ""                     # Claude via Anthropic; "" = ANTHROPIC_API_KEY env variable
@@ -44,28 +54,28 @@ class Settings:
     free_vram_between_stages: bool = False      # off: the recogniser and Higgs stay loaded; a local LLM still frees the GPU first
     speech_python: str = ""                         # Python to run the bundled speech engine with ("" = its own .venv)
     speech_cache: str = ""                          # folder with whisper/ and hf/ model caches ("" = engine's own)
-    chatterbox_python: str = "F:/tts-engines/chatterbox/.venv/Scripts/python.exe"   # expressive voices (MIT)
-    breeze_dir: str = "F:/tts-engines/breeze"       # Breeze TTS 2: code/, breeze-tts-2/ weights and its .venv
-    indextts_dir: str = "F:/tts-engines/index-tts"  # IndexTTS-2.5 checkout with checkpoints/ and its uv .venv
-    audiocpp_dir: str = "F:/tts-engines/audiocpp"   # audio.cpp release (bin/audiocpp_server.exe) + models/
+    chatterbox_python: str = _venv_python("chatterbox")   # voice fingerprints / voice-match check (MIT)
+    breeze_dir: str = _engine("breeze")             # optional: Breeze TTS 2: code/, breeze-tts-2/ weights and its .venv
+    indextts_dir: str = _engine("index-tts")        # optional: IndexTTS-2.5 checkout with checkpoints/ and its uv .venv
+    audiocpp_dir: str = _engine("audiocpp")         # audio.cpp release (bin/audiocpp_server.exe) + models/
     higgs_model: str = "models/Higgs-Audio-v3-TTS-4B-GGUF/higgs-audio-v3-tts-4b-q8_0.gguf"   # inside audiocpp_dir
     # OmniVoice (k2-fsa, CC-BY-NC weights): runs in VoiceStudio's environment with the snapshot it downloaded
-    omnivoice_python: str = "F:/VoiceStudio/.venv/Scripts/python.exe"
-    omnivoice_model: str = "F:/VoiceStudio-data/cache/models--k2-fsa--OmniVoice/snapshots/c5fdb5ccb189668d56333f77ba2629f4cd7535f4"
+    omnivoice_python: str = _venv_python("omnivoice")     # optional
+    omnivoice_model: str = _engine("omnivoice", "model")
 
     # Transcription
     source_language: str = "ar"
     clean_audio: bool = False                       # turn background music / noise down before Whisper and cloning
     clean_background_db: float = -18.0              # how far down (-60 = remove fully; gentler keeps fewer artefacts)
-    cleaner_python: str = "F:/tts-engines/cleaner/.venv/Scripts/python.exe"   # Python with Demucs installed
+    cleaner_python: str = _venv_python("cleaner")   # Python with Demucs installed
     whisper_model: str = "cohere:CohereLabs/cohere-transcribe-arabic-07-2026" # speech recogniser: a Whisper size, or cohere:/nemo:/seamless:<repo>
     beam_size: int = 5
     vad_filter: bool = True
     initial_prompt: str = ""
     max_line_seconds: float = 10.0                  # longest line before we split
-    pause_ms: int = 300                             # a silence this long counts as a pause (marked "." in the Arabic)
+    pause_ms: int = 400                             # a silence this long counts as a pause (marked "." in the Arabic)
     tone_from_audio: bool = False                   # MOSS-Audio hears each line's delivery; Breeze is directed by it
-    moss_dir: str = "F:/tts-engines/moss-audio"     # MOSS-Audio: code/, MOSS-Audio-4B-Instruct/ and its .venv
+    moss_dir: str = _engine("moss-audio")           # optional: MOSS-Audio: code/, MOSS-Audio-4B-Instruct/ and its .venv
     smart_blocks: bool = True                       # the proofread step groups the pauses into sentence blocks
     min_pause_split: float = 0.6                    # a pause this long ends a line
     guess_speakers: bool = True                     # tell speakers apart by voice (S1 speaks most), text guess as fallback
@@ -74,14 +84,14 @@ class Settings:
     keep_dhikr: bool = True                         # translate step: dhikr / tasbeeh stay in the speaker's own Arabic voice
     tashkeel: bool = True                           # proofread step: add diacritics (tashkeel) to the Arabic
     proofread_arabic: bool = True                   # proofread step: correct words that were clearly misheard
-    proof_model: str = ""                           # proofread step's model; "" = the translation model
+    proof_model: str = "Gemma-4-26B-A4B-It-IQ4_XS"                           # proofread step's model; "" = the translation model
     proof_batch: int = 5                            # lines per proofreading request (small models skip lines on long lists)
     proof_prompt: str = ""                          # proofread prompt; "" = the built-in one (pipeline.PROOF_PROMPT)
-    asr_second_pass: bool = False                   # 2nd Whisper pass (beam 10, no VAD); flags words they disagree on
+    asr_second_pass: bool = True                   # 2nd Whisper pass (beam 10, no VAD); flags words they disagree on
 
     # Translation
-    llm_model: str = "gemini-pro-latest"            # the Setup page recommends one for your GPU
-    temperature: object = None                      # None = not sent: each local model keeps its own default
+    llm_model: str = "Gemma-4-26B-A4B-It-IQ4_XS"            # the Setup page recommends one for your GPU
+    temperature: object = 0.2                       # None = not sent: each model keeps its own default (Claude: never sent)
     translation_prompt: str = ""                    # the translation prompt; "" = the built-in one (pipeline.PROMPT)
     lines_per_request: int = 30
     second_model: str = ""                          # 2nd-opinion translation model, "" = off; flags lines that differ
@@ -99,14 +109,14 @@ class Settings:
     silma_split: bool = True                        # clone: voice long lines sentence by sentence (less stutter)
     clean_reference: bool = False                   # clone: denoise the speaker sample first (can blur words; test per video)
     tts_min_match: float = 0.9
-    check_takes: bool = True                        # check each take (language, words, whine, voice match); off = first take is kept
-    video_flex: bool = True                         # HeyGen-style: the video slows / tightens around natural-paced English
-    max_video_stretch: float = 1.5                  # a segment may play up to this much slower
+    check_takes: bool = False                        # check each take (language, words, whine, voice match); off = first take is kept
+    video_flex: bool = False                         # HeyGen-style: the video slows / tightens around natural-paced English
+    max_video_stretch: float = 1.25                  # a segment may play up to this much slower
     video_shrink: bool = False                      # legacy saved runs; the video is never sped up (build_flex_track)
-    max_video_shrink: float = 1.2                   # ... up to this much faster
+    max_video_shrink: float = 1.5                   # ... up to this much faster
     squeeze_pauses: bool = False                    # cut pauses inside each voiced line to the Arabic's longest
     fast_retake: bool = False                       # voice an overrunning line again, faster (up to max_natural_speed)
-    max_natural_speed: float = 1.3                  # an overrunning line is voiced again up to this much faster
+    max_natural_speed: float = 1.0                  # an overrunning line is voiced again up to this much faster
     max_speedup: float = 1.25
     fit_lengths: bool = True                        # video_flex off: rewrite lines too long / too short for the speaker's time, re-voice
     follow_pauses: bool = True                      # video_flex off: the English pauses where the speaker pauses (silence only)
@@ -118,21 +128,21 @@ class Settings:
     # Output
     burn_subtitles: bool = True
     subtitle_languages: str = "en"                  # both | en | ar | none
-    subtitle_style: str = "deendub"                 # deendub (as on deendub.com, dubber/deendub_style.py) | classic
-    deendub_logo: bool = True                       # deendub.com logo bottom-right, as on the site
+    subtitle_style: str = "classic"                 # deendub (as on deendub.com, dubber/deendub_style.py) | classic
+    deendub_logo: bool = False                       # deendub.com logo bottom-right, as on the site
     ar_voice_engine: str = "chatterbox"              # legacy saved runs; shared voices now choose every target's engine
     bed_nasheed: str = ""                          # a background nasheed (assets/nasheeds) looped under the dub; "" = none
-    bed_db: float = -14.0                           # its level, in dB below the dubbed voice
+    bed_db: float = -22.0                           # its level, in dB below the dubbed voice
     end_card: bool = False                          # the deendub end card (assets/endcard) after the dub
     pop_filter: bool = False                        # tame plosive thumps ("p", "b") in the dubbed voice (pipeline.depop)
     enhance_voice: bool = True                      # clean the dubbed voice: echo, hiss, clicks (Resemble Enhance, pipeline.enhance_takes)
-    enhancer_python: str = "F:/tts-engines/enhance/.venv/Scripts/python.exe"   # Python with resemble-enhance installed
-    fill_gaps: bool = True                          # where nobody is dubbed, the original audio plays (athan, nasheed…)
+    enhancer_python: str = _venv_python("enhance")  # Python with resemble-enhance installed
+    fill_gaps: bool = False                          # where nobody is dubbed, the original audio plays (athan, nasheed…)
     fr_voice_engine: str = "higgs"                 # legacy saved runs; ignored by shared project presets
     es_voice_engine: str = "higgs"                 # legacy saved runs; ignored by shared project presets
     ur_voice_engine: str = "higgs"                 # legacy saved runs; Urdu still requires Higgs in shared voices
     pt_voice_engine: str = "higgs"                 # legacy saved runs; ignored by shared project presets
-    caption_scale: float = 1.0                      # burned caption size: 1.0 = deendub.com's (5.8% of the width)
+    caption_scale: float = 1.5                      # burned caption size: 1.0 = deendub.com's (5.8% of the width)
     cover_caption_box: bool = True                  # paint over captions already burned into the source
     # default subtitle area as fractions of the frame [x, y, w, h] (fits any video size); set from job 121118
     caption_frac: list = field(default_factory=lambda: [0.0033, 0.8593, 0.9918, 0.1389])
@@ -144,9 +154,9 @@ class Settings:
     ar_font_size: int = 31
     subtitle_chunk_chars: int = 85
     original_audio_db: float = -60.0                # the original track under the dub; -60 = left out (dub + background only)
-    keep_background: bool = True                    # put the separated music / room sound back at full level under the dub
+    keep_background: bool = False                    # put the separated music / room sound back at full level under the dub
     timeline_lanes: bool = True                     # separate the background even when it's left out, so the Output timeline can show it (once per video)
-    background_db: float = 0.0                      # its level: 0 = as in the original
+    background_db: float = -2.0                      # its level: 0 = as in the original
     video_crf: int = 20
 
     @classmethod

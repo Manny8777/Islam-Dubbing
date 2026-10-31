@@ -1,0 +1,34 @@
+name: Model report
+description: Results of testing a transcription, translation or voice model with bench/
+labels: [models]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Model and file
+      placeholder: e.g. Gemma-4-26B-A4B-It IQ4_XS (unsloth GGUF, 13.6 GB)
+    validations:
+      required: true
+  - type: dropdown
+    id: step
+    attributes:
+      label: Step
+      options: [Transcribe, Proofread, Translate, Voices, Other]
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware, VRAM used, speed
+      placeholder: RTX 4070 12 GB, 11.2 GB used, 24 s for 24 lines
+  - type: textarea
+    id: results
+    attributes:
+      label: Meaning errors found
+      description: Per video, the lines whose meaning was wrong (not just worded differently), with the reference.
+    validations:
+      required: true
+  - type: input
+    id: licence
+    attributes:
+      label: Licence

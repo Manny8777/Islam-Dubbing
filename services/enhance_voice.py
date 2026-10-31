@@ -1,7 +1,7 @@
 """Clean the dubbed voice: Resemble Enhance removes the hiss, room echo and clicks a voice clone copies from its
 sample, and restores the voice to full 44.1 kHz quality.
 
-Run with the enhancer environment's Python (F:/tts-engines/enhance: torch 2.1.1 cu121 + resemble-enhance, MIT):
+Run with the enhancer environment's Python (engines/enhance: torch 2.1.1 cu121 + resemble-enhance, MIT):
   python enhance_voice.py pairs.json
 
 pairs.json: [[src.wav, dst.wav], ...]. The model loads once for the whole list; each dst is written 44.1 kHz mono,

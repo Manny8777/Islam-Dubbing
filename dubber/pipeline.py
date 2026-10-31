@@ -442,6 +442,8 @@ def warm_voices(job: Job, s: Settings, log=print):
     engines_used = {(v or {}).get("engine") for v in (s.voices or {}).values()}
     if "higgs" not in engines_used or is_local(s.llm_model) or is_local(s.proof_model or s.llm_model):
         return
+    if s.free_vram_between_stages:    # a small card (8 GB profiles): Higgs can't sit beside the recogniser
+        return
     from . import engines
 
     def run():

@@ -25,7 +25,7 @@ class GermanChinese(unittest.TestCase):
 
     def test_bosnian_is_higgs_only(self):
         self.assertIn("ar-bs", languages.DIRECTIONS)
-        self.assertEqual(languages.LANGUAGES["bs"]["voice_engines"], ["higgs"])
+        self.assertEqual(languages.LANGUAGES["bs"]["voice_engines"], ["higgs", "omnivoice"])
         self.assertTrue(checks.NEGATIONS["bs"].search("Nemojte to nikada raditi"))
 
     def test_negations(self):

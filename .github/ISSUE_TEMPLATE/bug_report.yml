@@ -1,0 +1,30 @@
+name: Bug report
+description: Something doesn't install, crashes, or produces a wrong dub
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got. For a wrong dub, quote the line (Arabic and dub).
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Doctor output
+      description: Paste the output of `.venv\Scripts\python.exe setup\doctor.py` (it contains no API keys).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The last lines of the run's log (Output tab or workspace\_logs\). Remove anything private.
+      render: text
+  - type: input
+    id: profile
+    attributes:
+      label: Setup profile
+      placeholder: local16 / local8 / hybrid / cloud

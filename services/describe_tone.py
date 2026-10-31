@@ -17,7 +17,7 @@ import soundfile as sf
 import torch
 from scipy.signal import resample_poly
 
-MOSS_DIR = os.environ.get("MOSS_DIR", "F:/tts-engines/moss-audio")
+MOSS_DIR = os.environ.get("MOSS_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "engines", "moss-audio"))
 sys.path.insert(0, os.path.join(MOSS_DIR, "code"))
 from src.modeling_moss_audio import MossAudioModel  # noqa: E402
 from src.processing_moss_audio import MossAudioProcessor  # noqa: E402

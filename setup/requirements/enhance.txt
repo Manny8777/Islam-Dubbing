@@ -1,0 +1,15 @@
+# Voice clean-up (services/enhance_voice.py): Resemble Enhance (MIT), with PyTorch 2.1.1 + CUDA 12.1 (installed first).
+# setup/install.py adds resemble-enhance==0.0.1 itself with --no-deps: its own list pulls deepspeed (no Windows build,
+# training only; setup/stubs/deepspeed stands in) and gradio (not used).
+numpy==1.26.4
+librosa==0.11.0
+soundfile==0.14.0
+omegaconf==2.4.0
+matplotlib
+pandas
+rich
+scipy
+tabulate
+tqdm
+resampy==0.4.3
+requests

@@ -1462,7 +1462,11 @@ function bindDeenDubPublisher(j, vid) {
   }
   async function poll() {
     if (!current()) return;
-    try { paint(await api(`/api/jobs/${enc(j.id)}/publish-deendub`)); }
+    try {
+      const r = await api(`/api/jobs/${enc(j.id)}/publish-deendub`);
+      if (r.configured === false) { box.hidden = true; return; }   // no DeenDub admin key on this PC: nothing to publish to
+      paint(r);
+    }
     catch (e) {
       if (!current()) return;
       status.textContent = `Cannot check publishing: ${e.message}`;

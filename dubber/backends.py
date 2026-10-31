@@ -122,6 +122,8 @@ class ChatLLM:
 
     @classmethod
     def for_settings(cls, s):
+        from . import engines         # the app's own llama-swap starts on first use (setup/install.py installs it)
+        engines.ensure_llm(s)
         return cls(s.llm_url, s.llm_api_key, s.google_api_key, s.anthropic_api_key)
 
     @staticmethod
