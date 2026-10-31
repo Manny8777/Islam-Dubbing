@@ -1,4 +1,5 @@
 """The dubbing pipeline, split into resumable stages. Each job lives in workspace/<name>/ with a job.json."""
+import copy
 import datetime
 import difflib
 import hashlib
@@ -19,7 +20,7 @@ from .checks import DHIKR_RE, TAG_RE, dhikr_parts, spoken
 from .backends import ChatLLM, SpeechWorker
 from .config import WORKSPACE, Settings
 from .languages import DIRECTIONS, LANGUAGES, direction_codes, target_language, voice_engine, validate_shared_voices
-from . import render
+from . import render, timeline
 
 SR = 24000
 
@@ -130,17 +131,22 @@ def mark_step(job: Job, step, model):
 DUB_STAGES = [("tts", "Generate voices"), ("mix", "Build dubbed audio"), ("render", "Subtitles and video")]
 
 
-def prepare_stages(s: Settings):
+def prepare_stages(s: Settings, job: Job = None):
     skip = set()
     if not (s.clean_audio and pathlib.Path(s.cleaner_python).exists()):
         skip.add("clean")
+    cap_kind = transcript_captions(job)[0] if job else None
+    if cap_kind:
+        s = copy.copy(s)
+        s.whisper_model = f"captions:{cap_kind}"
     if not s.asr_second_pass or ":" in (s.whisper_model or ""):
         skip.add("asr2")
     if not s.guess_speakers:
         skip.add("speakers")
     if not tone_ready(s):
         skip.add("tone")
-    names = {"cohere": "Cohere", "nemo": "EgypTalk (NeMo)", "seamless": "Seamless", "audar": "Audar", "voxtral": "Voxtral"}
+    names = {"cohere": "Cohere", "nemo": "EgypTalk (NeMo)", "seamless": "Seamless", "audar": "Audar", "voxtral": "Voxtral",
+             "fish": "Fish Audio", "captions": f"{cap_kind} captions"}
     asr = names.get((s.whisper_model or "").split(":")[0]) if ":" in (s.whisper_model or "") else f"Whisper {s.whisper_model}"
     return [(k, f"Transcribe ({asr})" if k == "asr" else label) for k, label in PREPARE_STAGES if k not in skip]
 
@@ -190,7 +196,8 @@ def ensure_background(job: Job, s: Settings, log=print):
     """Videos transcribed before cleaning existed have no separated background: make it now (Demucs only,
     the transcript and voice samples are left as they are)."""
     bg = job.path("work", "background44.wav")
-    if bg.exists() or not s.keep_background or not pathlib.Path(s.cleaner_python).exists():
+    wanted = s.keep_background or getattr(s, "timeline_lanes", True)    # the Output timeline shows it muted when it's off
+    if bg.exists() or not wanted or not pathlib.Path(s.cleaner_python).exists():
         return
     log("Separating the background (music, room sound) for the mix…")
     mix, voice = job.path("work", "mix44.wav"), job.path("work", "bgsplit_voice44.wav")
@@ -223,7 +230,68 @@ def invalidate_speaker_references(job: Job):
                 candidate.unlink()
 
 
+def fish_transcribe(audio_path, s: Settings, language=None, model="transcribe-1-pro", log=print):
+    """Fish Audio's paid recogniser, in the speech worker's /asr shape: one segment per run of words without a pause,
+    each word {word, start, end}. The audio goes up as 48 kbps Opus (an hour is ~22 MB; the API takes up to 60 min).
+    Billed by audio length: $0.36 per hour."""
+    import time
+    import requests
+    from .engines import FISH_URL, fish_key
+    key = fish_key(s)
+    if not key:
+        raise RuntimeError("Fish Audio transcription needs an API key (Settings → Services).")
+    tmp = pathlib.Path(str(audio_path) + ".fish.ogg")
+    ffmpeg("-i", audio_path, "-ac", 1, "-c:a", "libopus", "-b:a", "48k", tmp)
+    data = {"ignore_timestamps": "false", "tag_audio_events": "false", "diarize": "false"}
+    if language:
+        data["language"] = language
+    t0, last = time.time(), ""
+    try:
+        for k in range(3):
+            try:
+                with open(tmp, "rb") as f:
+                    r = requests.post(f"{FISH_URL}/v1/asr", data=data, files={"audio": ("audio.ogg", f, "audio/ogg")},
+                                      headers={"Authorization": f"Bearer {key}", "model": model}, timeout=1800)
+            except requests.RequestException as e:
+                last = str(e)
+            else:
+                if r.status_code < 400:
+                    break
+                last = f"{r.status_code} {r.text[:200]}"
+                if r.status_code < 500:              # bad key, no credit, too long: retrying won't help
+                    raise RuntimeError(f"Fish Audio transcription refused ({last})")
+            log(f"  Fish Audio transcription failed ({last[:120]}); trying again")
+            time.sleep(5 * (k + 1))
+        else:
+            raise RuntimeError(f"Fish Audio transcription failed ({last})")
+    finally:
+        tmp.unlink(missing_ok=True)
+    d = r.json()
+    segments = []
+    for w in d.get("segments") or []:
+        word = {"word": " " + w["text"].strip(), "start": float(w["start"]), "end": float(w["end"])}
+        if segments and word["start"] - segments[-1]["end"] < s.pause_ms / 1000:
+            segments[-1]["words"].append(word)
+            segments[-1]["end"] = word["end"]
+        else:
+            segments.append({"start": word["start"], "end": word["end"], "words": [word]})
+    for seg in segments:
+        seg["text"] = "".join(w["word"] for w in seg["words"]).strip()
+    if not segments and d.get("text"):               # no word timings this time: the whole text as one segment
+        segments = [{"start": 0.0, "end": float(d.get("duration") or 0), "text": d["text"].strip(), "words": []}]
+    return {"segments": segments, "language": d.get("language_code") or language, "fish_text": d.get("text", ""),
+            "processing_seconds": round(time.time() - t0, 1)}
+
+
+def asr(s: Settings, audio_path, language=None, beam_size=5, vad=True, word_timestamps=True, prompt="", model="", log=print):
+    """The chosen recogniser: Fish Audio's API for "fish:<model>", else the speech worker."""
+    if (model or "").startswith("fish:"):
+        return fish_transcribe(audio_path, s, language, model.split(":", 1)[1], log=log)
+    return SpeechWorker(s.speech_url).transcribe(audio_path, language, beam_size, vad, word_timestamps, prompt, model)
+
+
 def transcribe(job: Job, s: Settings, log=print, on_stage=_noop_stage):
+    free_local_llm(s)
     on_stage("extract")
     a16 = job.path("work", "audio16k.wav")
     raw16 = job.path("work", "audio16k_raw.wav")
@@ -237,14 +305,30 @@ def transcribe(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     job.data["audio_cleaned"] = cleaned
     invalidate_speaker_references(job)
     shutil.rmtree(job.path("work", "emo"), ignore_errors=True)     # emotion samples come from this audio
+    job.path("work", "asr_words.json").unlink(missing_ok=True)     # so do the word timings
     if not cleaned:
         shutil.copyfile(raw16, a16)
         shutil.copyfile(job.path("work", "audio24k_raw.wav"), job.path("work", "audio24k.wav"))
     on_stage("asr")
-    addon = ":" in (s.whisper_model or "")          # cohere:/nemo:/seamless: models (no second pass for those)
-    log(f"Transcribing with {s.whisper_model}…")
-    r = SpeechWorker(s.speech_url).transcribe(a16, s.source_language, s.beam_size, s.vad_filter,
-                                              prompt=s.initial_prompt, model=s.whisper_model)
+    cap_kind, cap_path = transcript_captions(job)
+    if job.data.get("transcript_source") in CAPTION_KINDS and not cap_path:
+        log(f"  {CAPTION_KINDS[job.data['transcript_source']].capitalize()} aren't there; transcribing with "
+            f"{s.whisper_model} instead")
+    if cap_path:                                     # the video's own captions are the transcript
+        s = copy.copy(s)
+        s.whisper_model = f"captions:{cap_kind}"
+    addon = ":" in (s.whisper_model or "")          # cohere:/nemo:/seamless:/fish: models (no second pass for those)
+    fish = (s.whisper_model or "").startswith("fish:")   # word times, like Whisper: cut at the pauses found in the audio
+    if cap_path:
+        log(f"Transcript from {CAPTION_KINDS[cap_kind]} ({cap_path.name})")
+        r = captions_transcript(cap_path)
+        r["language"] = s.source_language
+        if r["word_times"]:      # their word times also serve the speaker turns (no Whisper run for word_times)
+            job.path("work", "asr_words.json").write_text(json.dumps(r, ensure_ascii=False), encoding="utf-8")
+        fish = r["word_times"]
+    else:
+        log(f"Transcribing with {s.whisper_model}…")
+        r = asr(s, a16, s.source_language, s.beam_size, s.vad_filter, prompt=s.initial_prompt, model=s.whisper_model, log=log)
     job.path("work", "asr.json").write_text(json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
     if s.asr_second_pass and not addon:
         on_stage("asr2")
@@ -256,7 +340,7 @@ def transcribe(job: Job, s: Settings, log=print, on_stage=_noop_stage):
                                                    False, model=s.whisper_model)
         job.path("work", "asr_pass2.json").write_text(json.dumps(r2, ensure_ascii=False, indent=1), encoding="utf-8")
     regions = None
-    if not addon:          # Whisper hides pauses inside its segments and word timings: find them in the audio
+    if not addon or fish:  # Whisper hides pauses inside its segments and word timings: find them in the audio
         try:
             regions = SpeechWorker(s.speech_url).vad(a16, s.pause_ms)
         except Exception as e:  # noqa: BLE001
@@ -268,10 +352,20 @@ def transcribe(job: Job, s: Settings, log=print, on_stage=_noop_stage):
         on_stage("speakers")
     labels = None
     if s.guess_speakers:
-        found = voice_speakers(job, pieces, s, log)
+        found = diarized_speakers(job, pieces, s, log) if s.speaker_detector == "nemotron" else None
+        by_text = found is None        # Nemotron needs no check from the text: 31/31 lines right on 115743 without it
+        if found is None:
+            found = voice_speakers(job, pieces, s, log)
         if found is not None:
-            labels, turns = found
-            pieces, labels = split_at_turns(job, pieces, labels, turns, s, log)
+            labels, turns, fine = found
+            words = word_times(job, s, log) if fine is not None else None
+            if words:                  # cut between words where a word's voice is clear
+                pieces, labels = split_by_words(pieces, labels, fine, words, log)
+                hints = {}
+            else:                      # no word times: cut at the voice windows and transcribe each part again
+                pieces, labels, hints = split_at_turns(job, pieces, labels, turns, s, log)
+            if by_text and fine is not None and len(set(labels)) > 1:
+                pieces, labels = check_speakers_text(job, pieces, labels, fine, s, log, hints)
         if labels is None:             # no voice fingerprints (engine missing): who speaks, judged from the text
             labels = guess_speakers(pieces, s, log)
     for i, p in enumerate(pieces):
@@ -310,8 +404,7 @@ def retranscribe_line(job: Job, s: Settings, line_id, model):
     if not src.exists():
         ffmpeg("-i", job.source, "-vn", "-ac", "1", "-ar", "16000", src)
     ffmpeg("-i", src, "-ss", max(0.0, u["start"] - 0.2), "-to", u["end"] + 0.2, clip)
-    r = SpeechWorker(s.speech_url).transcribe(clip, s.source_language, s.beam_size, False, word_timestamps=False,
-                                              prompt=s.initial_prompt, model=model)
+    r = asr(s, clip, s.source_language, s.beam_size, False, word_timestamps=False, prompt=s.initial_prompt, model=model)
     clip.unlink(missing_ok=True)
     text = " ".join(x["text"].strip() for x in r.get("segments", []) if x["text"].strip()) or r.get("text", "").strip()
     alts = [a for a in u.get("ar_alts", []) if a["model"] != model]
@@ -353,6 +446,7 @@ def warm_voices(job: Job, s: Settings, log=print):
 
     def run():
         try:
+            voice_source(job, s, log)             # the voice-only copy first, while the GPU has room
             engines.make_room_for("higgs", s.speech_url)
             url = engines.ensure_sidecar("higgs", s)
             ref = job.path("work", "warmup_ref.wav")
@@ -386,11 +480,16 @@ def gpu_for_llm(s: Settings, model, log=print):
 VOICE_WIN_S = 1.5          # voice fingerprints over windows this long ...
 VOICE_HOP_S = 0.5          # ... every this many seconds
 SPLIT_GAP = 0.09           # a group splits in two when each half is this much more alike inside than across
-MIN_SPEAKER_S = 4.0        # ... and each half has at least this much speech
+MIN_SPEAKER_S = 4.0        # ... and each half has this much speech, half of it sustained (2+ windows in a row in a piece)
 MAX_SPEAKERS = 4
-MIN_TURN_WINDOWS = 2       # a turn inside a piece needs this many windows (about 2 s) of the other voice
-MIN_TURN_S = 0.7           # ... and each part at least this long
-TURN_SNAP_S = 0.4          # the cut moves to the quietest moment this close to the turn
+SHORT_PIECE_S = 0.6        # pieces this short (a quick "no") still get one fingerprint ...
+SHORT_MARGIN = 0.05        # ... and join the voice it is this much closer to, else their neighbour's
+FINE_WIN_S = 0.6           # turns inside a piece: windows this long ...
+FINE_HOP_S = 0.2           # ... every this many seconds, each matched to the nearest voice ...
+FINE_MARGIN = 0.04         # ... when it is this much closer to it than to any other ...
+FINE_RUN = 3               # ... and a turn needs this many such windows in a row (a quick "no" is about 3)
+MIN_TURN_S = 0.35          # each part of a cut piece is at least this long ("لا")
+TURN_SNAP_S = 0.2          # the cut moves to the quietest moment this close to the turn
 
 
 def _two_means(X, c):
@@ -404,18 +503,28 @@ def _two_means(X, c):
     return lab
 
 
-def _best_split(X, min_n):
+def _sustained(lab, seg, m):
+    """How many windows of label m sit next to another m window in the same piece. A single speaker's one-window
+    shouts ("الغالب!" in job 20261021-002820) don't add up to a second voice; a real one talks for a while somewhere."""
+    same = (seg[1:] == seg[:-1]) & (lab[1:] == m) & (lab[:-1] == m)
+    run = np.zeros(len(lab), bool)
+    run[1:] |= same
+    run[:-1] |= same
+    return int(run.sum())
+
+
+def _best_split(X, seg, min_n):
     """The two-way split of unit vectors whose halves differ most: (gap, labels) or (None, None). Tries 2-means from
     the two least alike windows and from each of the 25 least typical ones, so a short second voice (a questioner's
     10 seconds against a sheikh's two minutes) is found too. gap = how much more alike each half is inside than
-    across (the smaller of the two)."""
+    across (the smaller of the two). seg = the piece each window belongs to."""
     S = X @ X.T
     mu = X.mean(0) / (np.linalg.norm(X.mean(0)) + 1e-9)
     i, j = np.unravel_index(np.argmin(S), S.shape)
     best = (None, None)
     for c in [[X[i], X[j]]] + [[mu, X[k]] for k in np.argsort(S.mean(1))[:25]]:
-        sub = _smooth_labels(_two_means(X, c))
-        if min((sub == 0).sum(), (sub == 1).sum()) < min_n:
+        sub = _smooth_labels(_two_means(X, c), seg)
+        if min((sub == 0).sum(), (sub == 1).sum()) < min_n or min(_sustained(sub, seg, 0), _sustained(sub, seg, 1)) < min_n // 2:
             continue
         A, B = X[sub == 0], X[sub == 1]
         gap = float(min((A @ A.T).mean(), (B @ B.T).mean()) - (A @ B.T).mean())
@@ -424,20 +533,25 @@ def _best_split(X, min_n):
     return best
 
 
-def _smooth_labels(lab, k=2):
-    """Each window takes the most common label among its 2k+1 neighbours in time: one stray window isn't a turn."""
+def _smooth_labels(lab, seg, k=2):
+    """Each window takes the most common label among its 2k+1 neighbours in time within the same piece: one stray
+    window isn't a turn. Not across pieces: in a quick question-and-answer every piece is a turn (job
+    20261026-115743, Heraclius and Abu Sufyan: smoothing across pauses folded each one-window answer into the
+    questions around it and hid the second voice)."""
     out = lab.copy()
     for t in range(len(lab)):
-        v, n = np.unique(lab[max(0, t - k):t + k + 1], return_counts=True)
+        a, b = max(0, t - k), t + k + 1
+        nb = lab[a:b][seg[a:b] == seg[t]]
+        v, n = np.unique(nb, return_counts=True)
         out[t] = v[np.argmax(n)]
     return out
 
 
-def voice_groups(X):
-    """Speaker label per window (time order). Starts as one speaker and splits a group in two while its halves are
-    clearly different voices: SPLIT_GAP more alike inside than across, MIN_SPEAKER_S each. On 20 videos a single
-    speaker's own variety (tone, shouting, recitation, music under the voice) gave gaps up to 0.055 (one 0.089);
-    two people 0.105-0.245."""
+def voice_groups(X, seg):
+    """Speaker label per window (time order; seg = each window's piece). Starts as one speaker and splits a group in
+    two while its halves are clearly different voices: SPLIT_GAP more alike inside than across, MIN_SPEAKER_S of
+    sustained speech each. On 90 videos a single speaker's own variety (tone, shouting, recitation, music under the
+    voice) gave gaps up to 0.089; two people 0.094-0.24."""
     lab, settled = np.zeros(len(X), int), set()
     while lab.max() + 1 < MAX_SPEAKERS:
         best = None
@@ -446,7 +560,7 @@ def voice_groups(X):
                 continue
             idx = np.where(lab == g)[0]
             min_n = int(MIN_SPEAKER_S / VOICE_HOP_S)
-            gap, sub = _best_split(X[idx], min_n) if len(idx) >= 2 * min_n else (None, None)
+            gap, sub = _best_split(X[idx], seg[idx], min_n) if len(idx) >= 2 * min_n else (None, None)
             if gap is None or gap < SPLIT_GAP:
                 settled.add(g)
             elif best is None or gap > best[0]:
@@ -455,7 +569,68 @@ def voice_groups(X):
             break
         lab[best[2]] = lab.max() + 1
         settled.discard(best[1])
-    return _smooth_labels(lab)
+    return _smooth_labels(lab, seg)
+
+
+DIAR_MIN_TALK_S = 1.0      # a voice Nemotron hears for less than this in the whole video is noise (a cough, an echo)
+DIAR_CLEAR = 0.5           # a frame belongs to a voice when it is this much more active than any other
+DIAR_RUN_S = 0.3           # a turn inside a piece: this long in the other voice (a quick «لا»)
+
+
+def diarized_speakers(job: Job, pieces, s: Settings, log=print):
+    """Who speaks each piece, from NVIDIA Nemotron 3 Diarization (speech engine /diarize): per-frame activity of each
+    voice over the whole video. It caught the host's quick questions between a guest's answers that the fingerprint
+    windows merged into one voice (job youtube_com_20261030-154858: 3 voices in the first 30 s, voice_speakers 2).
+    Returns (labels, turns, fine) like voice_speakers, with the frames' activities as fine["sim"], so split_by_words and
+    check_speakers_text work on them unchanged; None if the engine can't run it (voice_speakers takes over)."""
+    try:
+        r = SpeechWorker(s.speech_url).diarize(job.path("work", "audio16k.wav"))
+    except Exception as e:  # noqa: BLE001
+        log(f"  Nemotron speaker detection unavailable ({str(e)[:100]}); using voice fingerprints")
+        return None
+    P, hop = np.array(r["probs"], dtype=np.float32), float(r["hop"])
+    if P.ndim != 2 or not P.shape[1]:
+        log("  speakers (Nemotron): 1")
+        return ["S1"] * len(pieces), {}, None
+    talk = (P > 0.5).sum(0) * hop
+    keep = [g for g in np.argsort(-talk) if talk[g] >= DIAR_MIN_TALK_S] or [int(np.argmax(talk))]
+    P = P[:, keep]                                   # column k = S{k+1}, most talk first
+    names = [f"S{k + 1}" for k in range(len(keep))]
+    t = (np.arange(len(P)) + 0.5) * hop
+    log(f"  speakers (Nemotron): {len(keep)} (" + ", ".join(f"{n} {talk[g]:.0f}s" for n, g in zip(names, keep))
+        + f"; {r.get('processing_seconds', '?')} s)")
+    labels, last = [], names[0]
+    for p in pieces:
+        m = (t >= p["start"]) & (t <= p["end"])
+        if m.any() and P[m].max() > 0.1:
+            last = names[int(np.argmax(P[m].mean(0)))]
+        labels.append(last)
+    if len(keep) == 1:
+        return labels, {}, None
+    turns = {}
+    for i, p in enumerate(pieces):
+        m = np.flatnonzero((t >= p["start"]) & (t <= p["end"]))
+        runs = []                                    # [first frame time, last frame time, speaker]
+        for k in m:
+            top = np.sort(P[k])[-2:]
+            if top[1] - top[0] < DIAR_CLEAR:
+                continue
+            sp = names[int(np.argmax(P[k]))]
+            if runs and runs[-1][2] == sp:
+                runs[-1][1] = t[k]
+            else:
+                runs.append([t[k], t[k], sp])
+        runs = [x for x in runs if x[1] - x[0] + hop >= DIAR_RUN_S]
+        merged = []
+        for x in runs:
+            if merged and merged[-1][2] == x[2]:
+                merged[-1][1] = x[1]
+            else:
+                merged.append(x)
+        if len(merged) > 1:
+            labels[i] = merged[0][2]
+            turns[i] = [(round(float(a[1] + b[0]) / 2, 2), b[2]) for a, b in zip(merged, merged[1:])]
+    return labels, turns, {"names": names, "t": t, "sim": P}
 
 
 def voice_speakers(job: Job, pieces, s: Settings, log=print):
@@ -463,15 +638,18 @@ def voice_speakers(job: Job, pieces, s: Settings, log=print):
     engine's CPU) over short windows every VOICE_HOP_S, grouped by voice_groups. Short windows catch a quick
     question and answer inside one piece, which a fingerprint of the whole piece blurs into one voice (job
     20261020-232523: host and guest, whole-piece fingerprints 0.85 alike). Each piece takes its windows' most common
-    speaker; pieces too short for a window take their neighbour's. S1 speaks most. Returns None if it can't run.
-    Checked on 20 videos: every single speaker stays one; 213424 (uncle / woman) and 232523 (host / guest) split."""
+    speaker; a very short piece (a quick "no") joins the voice its one fingerprint is clearly closer to, else takes
+    its neighbour's. S1 speaks most. Returns None if it can't run. Checked on 90 videos: every single speaker stays
+    one; 213424 (uncle / woman), 232523 (host / guest) and 115743 (Heraclius / Abu Sufyan) split."""
     import requests
     from . import engines
-    wins, owner = [], []
+    wins, owner, short = [], [], set()
     for i, p in enumerate(pieces):
         t, end = p["start"], p["end"]
         if end - t < VOICE_WIN_S:
-            if end - t >= 0.8:
+            if end - t >= SHORT_PIECE_S:
+                if end - t < 0.8:
+                    short.add(len(wins))       # too short to group voices by, fine to match one
                 wins.append([t, end])
                 owner.append(i)
             continue
@@ -489,11 +667,23 @@ def voice_speakers(job: Job, pieces, s: Settings, log=print):
     except Exception as e:  # noqa: BLE001
         log(f"  voice-based speaker detection unavailable ({str(e)[:100]})")
         return None
-    keep = [k for k, e in enumerate(embs) if e]
+    keep = [k for k, e in enumerate(embs) if e and k not in short]
     if not keep:
         return ["S1"] * len(pieces), {}
-    lab = voice_groups(np.array([embs[k] for k in keep], dtype=np.float32))
+    X = np.array([embs[k] for k in keep], dtype=np.float32)
+    lab = voice_groups(X, np.array([owner[k] for k in keep]))
     n = int(lab.max()) + 1
+    if n > 1:
+        cent = np.array([X[lab == g].mean(0) for g in range(n)])
+        cent /= np.linalg.norm(cent, axis=1, keepdims=True) + 1e-9
+        extra = []
+        for k in sorted(short):
+            if embs[k]:
+                sim = cent @ np.array(embs[k], dtype=np.float32)
+                if np.diff(np.sort(sim)[-2:])[0] >= SHORT_MARGIN:
+                    extra.append((k, int(np.argmax(sim))))
+        keep += [k for k, _ in extra]
+        lab = np.concatenate([lab, np.array([g for _, g in extra], int)])
     talk = np.bincount(lab, minlength=n) * VOICE_HOP_S
     order = {v: r for r, v in enumerate(np.argsort(-talk))}
     votes = {}
@@ -506,30 +696,394 @@ def voice_speakers(job: Job, pieces, s: Settings, log=print):
         labels.append(last)
     first = next((x for x in labels if x), "S1")
     labels = [x or first for x in labels]
-    turns = {}                  # piece -> [(time, speaker from then on)] where the voice changes inside it
-    if n > 1:
-        by_piece = {}
-        for k, v in zip(keep, lab):
-            by_piece.setdefault(owner[k], []).append((wins[k][0], f"S{order[int(v)] + 1}"))
-        for i, ws in by_piece.items():
-            runs = []                                   # [first window start, last window start, speaker, count]
-            for t, sp in ws:
-                if runs and runs[-1][2] == sp:
-                    runs[-1][1], runs[-1][3] = t, runs[-1][3] + 1
-                else:
-                    runs.append([t, t, sp, 1])
-            runs = [r for r in runs if r[3] >= MIN_TURN_WINDOWS]
-            merged = []
-            for r in runs:
-                if merged and merged[-1][2] == r[2]:
-                    merged[-1][1] = r[1]
-                else:
-                    merged.append(r)
-            if len(merged) > 1:
-                turns[i] = [(round((a[1] + VOICE_WIN_S + b[0]) / 2, 2), b[2]) for a, b in zip(merged, merged[1:])]
-                labels[i] = merged[0][2]
     log(f"  speakers by voice: {n} (" + ", ".join(f"S{order[v] + 1} {talk[v]:.0f}s" for v in np.argsort(-talk)) + ")")
-    return labels, turns
+    turns, fine = {}, None      # piece -> [(time, speaker from then on)] where the voice changes inside it
+    if n > 1:
+        try:
+            turns, fine = _fine_turns(job, url, pieces, cent, [f"S{order[g] + 1}" for g in range(n)])
+        except Exception as e:  # noqa: BLE001 - keep pieces whole
+            log(f"  couldn't look for turns inside pieces ({str(e)[:100]})")
+        for i, ts in turns.items():
+            labels[i] = ts[0][1]
+            turns[i] = ts[1:]
+    return labels, turns, fine
+
+
+def _fine_turns(job: Job, url, pieces, cent, names):
+    """Where the voice changes inside a piece, once the voices are known: FINE_WIN_S windows every FINE_HOP_S, each
+    matched to the nearest voice. The 1.5 s windows that find the voices are too coarse for a one-word answer said
+    with no pause after the question (job 20261026-115743: «أيزيدون أم ينقصون؟ — يزيدون»; «قبل أن يقول ما قال؟ — لا»).
+    Returns ({piece: [(start, first speaker), (time, speaker from then on), ...]} for pieces with a turn, the windows'
+    scores {"names": [S1, ...], "t": [window middle], "sim": [[closeness to each voice]]} for check_speakers_text)."""
+    import requests
+    wins, owner = [], []
+    for i, p in enumerate(pieces):
+        t = p["start"]
+        while t + FINE_WIN_S <= p["end"] + 0.01:
+            wins.append([round(t, 2), round(t + FINE_WIN_S, 2)])
+            owner.append(i)
+            t += FINE_HOP_S
+    with open(job.path("work", "audio16k.wav"), "rb") as f:
+        r = requests.post(f"{url}/embed-segments", files={"audio": f}, timeout=1800, data={"segments": json.dumps(wins)})
+    r.raise_for_status()
+    by_piece, fine = {}, {"names": names, "t": [], "sim": []}
+    for w, i, e in zip(wins, owner, r.json()["embeddings"]):
+        sp = None
+        if e:
+            sim = cent @ np.array(e, dtype=np.float32)
+            fine["t"].append(w[0] + FINE_WIN_S / 2)
+            fine["sim"].append(sim)
+            if np.diff(np.sort(sim)[-2:])[0] >= FINE_MARGIN:
+                sp = names[int(np.argmax(sim))]
+        by_piece.setdefault(i, []).append((w[0], sp))
+    fine["t"], fine["sim"] = np.array(fine["t"]), np.array(fine["sim"])
+    turns = {}
+    for i, ws in by_piece.items():
+        runs = []                                   # [first window start, last window start, speaker, count]
+        for t, sp in ws:
+            if sp and runs and runs[-1][2] == sp and t - runs[-1][1] < FINE_HOP_S * 1.5:
+                runs[-1][1], runs[-1][3] = t, runs[-1][3] + 1
+            elif sp:
+                runs.append([t, t, sp, 1])
+        edge = {k for k, x in enumerate(runs) if x[0] == ws[0][0] or x[1] == ws[-1][0]}
+        merged = []                                 # a run that opens or closes the piece has a pause on one side
+        for x in (x for k, x in enumerate(runs) if x[3] >= FINE_RUN - (k in edge)):
+            if merged and merged[-1][2] == x[2]:
+                merged[-1][1] = x[1]
+            else:
+                merged.append(x)
+        if len(merged) > 1:
+            turns[i] = [(pieces[i]["start"], merged[0][2])] + [
+                (round((a[1] + b[0] + FINE_WIN_S) / 2, 2), b[2]) for a, b in zip(merged, merged[1:])]
+    return turns, fine
+
+
+SPEAKER_CHECK = """This is an Arabic clip with more than one speaker. A voice analysis has already said who speaks each
+numbered piece ([S1], [S2], ...); the pieces were cut wherever someone paused. The voice analysis misses very short
+replies said with no pause after a question, and now and then gives a short piece the wrong speaker.
+
+Check the speakers against the meaning and fix only clear mistakes:
+- One piece holding a question to the other person and that person's reply (often one word: لا، نعم، بلى، أجل, or a
+  word repeated from the question): split the piece between them.
+- One piece holding the end of one speaker's sentence and the start of the other's reply: split it.
+- A short piece that clearly replies to the question before it, or clearly continues the same speaker's sentence,
+  but carries the other speaker: relabel it.
+A note like "voice: S2 from 1.4s" means the voice seems to change that far into the piece: split it there if the
+words agree (a question ends and its reply begins about there). A note like "voice by word: قبل=? قال=? لا=S2" gives
+the voice heard on each word (? = too close to call): a word that clearly sounds like another speaker, where the
+meaning allows a reply there, is a strong sign to split before it; the ? words are for the meaning to decide. A question that runs on across a pause stays with
+its asker («هل اتهمه أحد بالكذب؟» then «قبل أن يقول ما قال؟» is one question).
+Change nothing else. Someone answering their own question (common in talks: «هل الأجر واحد؟ لا طبعاً») or quoting
+someone is still one speaker. Use only the speakers already listed. When unsure, change nothing.
+
+Return ONLY a JSON array of changes, [] if none. To relabel a whole piece: {"piece": <number>, "speaker": "S2"}.
+To split one: {"piece": <number>, "parts": [{"text": "<its first words, copied exactly>", "speaker": "S1"},
+{"text": "<the rest, copied exactly>", "speaker": "S2"}]}."""
+SPEAKER_VETO = 0.02        # a text fix is dropped when the voice clearly says otherwise (this much closer to the other)
+
+
+def _norm_words(text):
+    """(word, comparable form) for each word: no tashkeel, punctuation or hamza differences, so the model's copy of a
+    piece can be matched to its words."""
+    out = []
+    for w in text.split():
+        n = re.sub(r"[ً-ْٰـ]|[^\w]|_", "", w)
+        n = re.sub("[أإآ]", "ا", n).replace("ة", "ه").replace("ى", "ي")
+        if n:
+            out.append((w, n))
+    return out
+
+
+def _voice_lean(fine, a, b, sp, other):
+    """How much closer the voice between a and b is to sp than to other (mean over the fine windows), None if no window
+    sits there."""
+    names, t = fine["names"], fine["t"]
+    m = (t >= a) & (t <= b)
+    if sp not in names or other not in names or not m.any():
+        return None
+    sim = fine["sim"][m]
+    return float((sim[:, names.index(sp)] - sim[:, names.index(other)]).mean())
+
+
+WORD_TURN_S = 0.3          # a turn inside a piece: words lasting this long ...
+WORD_TURN_MARGIN = 0.08    # ... this much closer to one voice (a quick «لا»); longer stretches need FINE_MARGIN
+WORD_LEAN = 0.02           # unclear words between turns go to the voice they lean to by this much, else a neighbour
+
+
+def word_times(job: Job, s: Settings, log=print):
+    """Where each word is said, from the speech engine's Whisper (word timestamps, no pause filter so a quick «لا»
+    stays): [(start, end, comparable form)]. Only for clips with more than one voice: the recogniser (Cohere) cuts at
+    pauses and gives no word times, so a question and a reply said with no pause share a piece and couldn't be cut
+    between their words (job 20261026-115743: «قبل أن يقول ما قال؟ لا»). Cached in work/asr_words.json."""
+    cache = job.path("work", "asr_words.json")
+    if cache.exists():
+        r = json.loads(cache.read_text(encoding="utf-8"))
+    else:
+        log("  word timings for the speaker turns (Whisper)…")
+        try:
+            r = SpeechWorker(s.speech_url).transcribe(job.path("work", "audio16k.wav"), s.source_language, 5, False, True)
+        except Exception as e:  # noqa: BLE001 - cut by voice windows instead
+            log(f"  word timings unavailable ({str(e)[:100]})")
+            return None
+        cache.write_text(json.dumps(r, ensure_ascii=False), encoding="utf-8")
+    out = []
+    for seg in r.get("segments") or []:
+        for w in seg.get("words") or []:
+            n = _norm_words(w.get("word", ""))
+            if n:
+                out.append((float(w["start"]), float(w["end"]), "".join(x for _, x in n)))
+    return out or None
+
+
+def _align_words(p, words):
+    """The piece's own words (its recogniser's text) with times taken from the matching Whisper words; words Whisper
+    heard differently get times spread between their matched neighbours by length."""
+    mine = _norm_words(p["text"])
+    if not mine:
+        return []
+    near = [w for w in words if w[1] > p["start"] - 0.5 and w[0] < p["end"] + 0.5]
+    times = [None] * len(mine)
+    sm = difflib.SequenceMatcher(None, [n for _, n in mine], [w[2] for w in near], autojunk=False)
+    for a, b, size in sm.get_matching_blocks():
+        for k in range(size):
+            times[a + k] = (max(p["start"], near[b + k][0]), min(p["end"], near[b + k][1]))
+    k = 0
+    while k < len(mine):                       # fill the gaps between matched words
+        if times[k] is not None:
+            k += 1
+            continue
+        j = k
+        while j < len(mine) and times[j] is None:
+            j += 1
+        lo = times[k - 1][1] if k else p["start"]
+        hi = times[j][0] if j < len(mine) else p["end"]
+        hi = max(hi, lo)
+        size = sum(len(n) for _, n in mine[k:j])
+        t = lo
+        for m in range(k, j):
+            d = (hi - lo) * len(mine[m][1]) / size
+            times[m] = (t, t + d)
+            t += d
+        k = j
+    for m in range(1, len(times)):             # keep them in order
+        if times[m][0] < times[m - 1][1]:
+            times[m] = (times[m - 1][1], max(times[m - 1][1], times[m][1]))
+    return [{"word": w, "start": round(a, 3), "end": round(b, 3)} for (w, _), (a, b) in zip(mine, times)]
+
+
+def _word_voices(fine, ws):
+    """Each word's closeness to each voice: the fine windows centred on it (a short word borrows its neighbours')."""
+    out = []
+    for w in ws:
+        m = (fine["t"] >= w["start"] - 0.1) & (fine["t"] <= w["end"] + 0.1)
+        if not m.any():
+            mid = (w["start"] + w["end"]) / 2
+            m = np.abs(fine["t"] - mid) <= FINE_HOP_S
+        out.append(fine["sim"][m].mean(0) if m.any() else None)
+    return out
+
+
+def split_by_words(pieces, labels, fine, words, log=print):
+    """Cut pieces where the voice changes inside them, between words: a stretch of words clearly in another voice
+    (WORD_TURN_S long and WORD_TURN_MARGIN closer, or 0.8 s and FINE_MARGIN) starts a part; unclear words around it go
+    to the voice they lean to (WORD_LEAN), else stay with a neighbour. Each part keeps the recogniser's own words, so
+    nothing is transcribed again. Every piece gets its word times in "words" for check_speakers_text."""
+    names = fine["names"]
+    out_p, out_l, cuts = [], [], 0
+    for p, lab in zip(pieces, labels):
+        ws = _align_words(p, words)
+        p = dict(p, words=ws)
+        sims = _word_voices(fine, ws) if ws else []
+        who = [None] * len(ws)
+        k = 0
+        while k < len(ws):                     # strong runs: same nearest voice, each word FINE_MARGIN closer
+            if sims[k] is None or np.diff(np.sort(sims[k])[-2:])[0] < FINE_MARGIN:
+                k += 1
+                continue
+            g = int(np.argmax(sims[k]))
+            j = k
+            while (j < len(ws) and sims[j] is not None and int(np.argmax(sims[j])) == g
+                   and np.diff(np.sort(sims[j])[-2:])[0] >= FINE_MARGIN):
+                j += 1
+            dur = ws[j - 1]["end"] - ws[k]["start"]
+            marg = float(np.mean([np.diff(np.sort(sims[m])[-2:])[0] for m in range(k, j)]))
+            if (dur >= WORD_TURN_S and marg >= WORD_TURN_MARGIN) or (dur >= 0.8 and marg >= FINE_MARGIN):
+                for m in range(k, j):
+                    who[m] = names[g]
+            k = j
+        if not any(who) or len({x for x in who if x}) == 1 and all(who) and who[0] == lab:
+            out_p.append(p)
+            out_l.append(lab)
+            continue
+        k = 0
+        while k < len(ws):                     # the unclear stretches between them
+            if who[k]:
+                k += 1
+                continue
+            j = k
+            while j < len(ws) and not who[j]:
+                j += 1
+            v = [sims[m] for m in range(k, j) if sims[m] is not None]
+            fill = None
+            if v and ws[j - 1]["end"] - ws[k]["start"] >= MIN_TURN_S:
+                mv = np.mean(v, axis=0)
+                if np.diff(np.sort(mv)[-2:])[0] >= WORD_LEAN:
+                    fill = names[int(np.argmax(mv))]
+            if fill is None:                   # too short or unclear: a neighbour's voice, the piece's own if it's one
+                around = [x for x in (who[k - 1] if k else None, who[j] if j < len(ws) else None) if x]
+                fill = lab if lab in around else around[0]
+            for m in range(k, j):
+                who[m] = fill
+            k = j
+        parts = []                             # [first word, last word, speaker]
+        for m, sp in enumerate(who):
+            if parts and parts[-1][2] == sp:
+                parts[-1][1] = m
+            else:
+                parts.append([m, m, sp])
+        merged = []                            # a part shorter than WORD_TURN_S joins its neighbour
+        for a, b, sp in parts:
+            if merged and ws[b]["end"] - ws[a]["start"] < WORD_TURN_S:
+                merged[-1][1] = b
+            elif merged and ws[merged[-1][1]]["end"] - ws[merged[-1][0]]["start"] < WORD_TURN_S:
+                merged[-1][1:] = [b, sp]
+            elif merged and merged[-1][2] == sp:
+                merged[-1][1] = b
+            else:
+                merged.append([a, b, sp])
+        if len(merged) == 1:
+            out_p.append(p)
+            out_l.append(merged[0][2])
+            continue
+        for n, (a, b, sp) in enumerate(merged):
+            start = p["start"] if n == 0 else round((ws[a - 1]["end"] + ws[a]["start"]) / 2, 3)
+            end = p["end"] if n == len(merged) - 1 else round((ws[b]["end"] + ws[b + 1]["start"]) / 2, 3)
+            out_p.append({"start": start, "end": end, "text": " ".join(w["word"] for w in ws[a:b + 1]),
+                          "words": ws[a:b + 1]})
+            out_l.append(sp)
+        cuts += len(merged) - 1
+    for k, p in enumerate(out_p):
+        p["id"] = k
+    if cuts:
+        log(f"  cut {cuts} piece(s) between words where the speaker changes")
+    return out_p, out_l
+
+
+def _voice_note(p, lab, fine):
+    """For the speaker check: "; voice by word: قبل=? ... لا=S2" when a word in the piece clearly sounds like another
+    speaker (? = too close to call)."""
+    ws = p.get("words") or []
+    if len(ws) < 2 or not all("start" in w for w in ws):
+        return ""
+    marks = []
+    for w, sim in zip(ws, _word_voices(fine, ws)):
+        clear = sim is not None and np.diff(np.sort(sim)[-2:])[0] >= FINE_MARGIN
+        marks.append(fine["names"][int(np.argmax(sim))] if clear else "?")
+    if all(m in (lab, "?") for m in marks):
+        return ""
+    return "; voice by word: " + " ".join(f"{w['word']}={m}" for w, m in zip(ws, marks))
+
+
+def check_speakers_text(job: Job, pieces, labels, fine, s: Settings, log=print, hints=None):
+    """Read the speakers found by voice against the text (proof model): a question and its one-word answer said with no
+    pause (job 20261026-115743: «هل قاتلتموه؟ نعم»), or a short reply given the asker's voice. The model proposes fixes;
+    each is kept only if the voice doesn't clearly disagree (SPEAKER_VETO), and a split's time comes from the voice
+    windows near the model's word boundary. Only runs when the voice found two or more speakers."""
+    model = proof_model(s)
+    names = sorted(set(labels))
+    gpu_for_llm(s, model, log)
+    llm = ChatLLM.for_settings(s)
+    log(f"Checking the speakers against the text with {model}…")
+    changes = []
+    for k in range(0, len(pieces), 120):
+        batch = range(k, min(len(pieces), k + 120))
+        prev = range(max(0, k - 3), k)
+        user = (("Previous pieces, for context only:\n" + "\n".join(f"[{labels[i]}] {pieces[i]['text']}" for i in prev)
+                 + "\n\n") if prev else "") + f"Speakers: {', '.join(names)}\nPieces:\n" + "\n".join(
+            f"{i + 1}. [{labels[i]}] {pieces[i]['text']}  ({pieces[i]['end'] - pieces[i]['start']:.1f}s"
+            + "".join(f"; voice: {sp} from {t:.1f}s" for t, sp in (hints or {}).get(i, []))
+            + _voice_note(pieces[i], labels[i], fine) + ")" for i in batch)
+        try:
+            changes += _ask_json(llm, model, SPEAKER_CHECK, user, job, s)
+        except Exception as e:  # noqa: BLE001 - no model, no key, bad reply: the voice's speakers stand
+            log(f"  speaker check failed ({str(e)[:80]}); keeping the voice's speakers")
+            return pieces, labels
+    out_p, out_l = [dict(p) for p in pieces], list(labels)
+    split, relabelled, vetoed = {}, 0, 0
+    for c in changes:
+        try:
+            i = int(c["piece"]) - 1
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not 0 <= i < len(pieces) or i in split:
+            continue
+        p = pieces[i]
+        if "parts" not in c:
+            sp = str(c.get("speaker", "")).upper()
+            if sp not in names or sp == labels[i]:
+                continue
+            lean = _voice_lean(fine, p["start"], p["end"], sp, labels[i])
+            if lean is not None and lean < -SPEAKER_VETO:
+                vetoed += 1
+                continue
+            out_l[i] = sp
+            relabelled += 1
+            continue
+        parts = [x for x in c.get("parts") or [] if isinstance(x, dict)]
+        words = _norm_words(p["text"])
+        got = [_norm_words(str(x.get("text", ""))) for x in parts]
+        sps = [str(x.get("speaker", "")).upper() for x in parts]
+        if (len(parts) < 2 or any(sp not in names for sp in sps) or any(not g for g in got)
+                or [n for g in got for _, n in g] != [n for _, n in words]):
+            continue
+        cuts, n = [], 0                         # word index where each part starts
+        for g in got:
+            cuts.append(n)
+            n += len(g)
+        chars = np.cumsum([0] + [len(x) for _, x in words])
+        dur = p["end"] - p["start"]
+        bounds = [p["start"]]
+        wt = p.get("words") or []
+        if len(wt) == len(words) and all("start" in w for w in wt):   # word times: cut between the two words
+            bounds += [round((wt[c - 1]["end"] + wt[c]["start"]) / 2, 3) for c in cuts[1:]]
+        for j in range(len(bounds), len(parts)):
+            est = p["start"] + dur * chars[cuts[j]] / chars[-1]
+            lo = max(bounds[-1] + MIN_TURN_S, est - 0.6)
+            hi = min(p["end"] - MIN_TURN_S, est + 0.6)
+            if hi < lo:
+                break
+            nxt = p["start"] + dur * chars[cuts[j + 1]] / chars[-1] if j + 1 < len(parts) else p["end"]
+            best, best_t = None, est if lo <= est <= hi else (lo + hi) / 2
+            for t in np.arange(lo, hi + 0.01, 0.05):    # the voice decides where exactly between the words
+                a = _voice_lean(fine, bounds[-1], t, sps[j - 1], sps[j])
+                b = _voice_lean(fine, t, nxt, sps[j], sps[j - 1])
+                if a is not None and b is not None and (best is None or a + b > best):
+                    best, best_t = a + b, float(t)
+            bounds.append(round(best_t, 3))
+        bounds.append(p["end"])
+        if len(bounds) != len(parts) + 1:
+            continue
+        leans = [_voice_lean(fine, bounds[j], bounds[j + 1], sps[j], sps[j - 1] if j else sps[1])
+                 for j in range(len(parts))]
+        if any(x is not None and x < -SPEAKER_VETO for x in leans):
+            vetoed += 1
+            continue
+        split[i] = [{"start": bounds[j], "end": bounds[j + 1],
+                     "words": wt[cuts[j]:cuts[j] + len(got[j])] if len(wt) == len(words) else [],
+                     "text": " ".join(w for w, _ in words[cuts[j]:cuts[j] + len(got[j])])} for j in range(len(parts))], sps
+    new_p, new_l = [], []
+    for i, p in enumerate(out_p):
+        if i in split:
+            new_p += split[i][0]
+            new_l += split[i][1]
+        else:
+            new_p.append(p)
+            new_l.append(out_l[i])
+    for k, p in enumerate(new_p):
+        p["id"] = k
+    log(f"  text check: {len(split)} piece(s) split, {relabelled} relabelled"
+        + (f", {vetoed} change(s) dropped because the voice disagrees" if vetoed else ""))
+    return new_p, new_l
 
 
 def split_at_turns(job: Job, pieces, labels, turns, s: Settings, log=print):
@@ -537,7 +1091,7 @@ def split_at_turns(job: Job, pieces, labels, turns, s: Settings, log=print):
     the quietest moment near the turn, and transcribe each part again so every piece has one speaker. Without this
     the question is dubbed in the answerer's voice (job 20261020-232523)."""
     if not turns:
-        return pieces, labels
+        return pieces, labels, {}
     y, sr = sf.read(job.path("work", "audio16k.wav"), dtype="float32")
     if y.ndim > 1:
         y = y.mean(axis=1)
@@ -552,7 +1106,7 @@ def split_at_turns(job: Job, pieces, labels, turns, s: Settings, log=print):
         return max(0, a) / sr + int(np.argmin(e)) / sr
 
     sw = SpeechWorker(s.speech_url)
-    out_p, out_l, cuts = [], [], 0
+    out_p, out_l, cuts, hints = [], [], 0, {}   # hints: piece -> [(seconds in, speaker)] for turns not cut here
     for i, p in enumerate(pieces):
         if i not in turns:
             out_p.append(p)
@@ -570,7 +1124,7 @@ def split_at_turns(job: Job, pieces, labels, turns, s: Settings, log=print):
             clip = job.path("work", f"turn_{i}_{k}.wav")
             sf.write(clip, y[int(bounds[k] * sr):int(bounds[k + 1] * sr)], sr)
             try:
-                r = sw.transcribe(clip, s.source_language, s.beam_size, False, prompt=s.initial_prompt, model=s.whisper_model)
+                r = asr(s, clip, s.source_language, s.beam_size, False, prompt=s.initial_prompt, model=s.whisper_model, log=log)
                 text = " ".join(x["text"].strip() for x in r.get("segments") or []).strip()
             except Exception as e:  # noqa: BLE001 - keep the piece whole
                 log(f"  couldn't transcribe a turn inside {p['start']:.1f}s ({str(e)[:80]})")
@@ -580,6 +1134,7 @@ def split_at_turns(job: Job, pieces, labels, turns, s: Settings, log=print):
                 clip.unlink(missing_ok=True)
             parts.append({"start": round(bounds[k], 3), "end": round(bounds[k + 1], 3), "text": text, "words": []})
         if not parts or len(parts) < 2 or not all(x["text"] for x in parts):
+            hints[len(out_p)] = [(round(t - p["start"], 1), sp) for t, sp in turns[i]]
             out_p.append(p)
             out_l.append(labels[i])
             continue
@@ -590,7 +1145,7 @@ def split_at_turns(job: Job, pieces, labels, turns, s: Settings, log=print):
         p["id"] = k
     if cuts:
         log(f"  cut {cuts} piece(s) where the speaker changes mid-piece")
-    return out_p, out_l
+    return out_p, out_l, hints
 
 
 def guess_speakers(segments, s: Settings, log=print):
@@ -605,7 +1160,7 @@ def guess_speakers(segments, s: Settings, log=print):
         numbered = "\n".join(f"{i}. {x['text'].strip()}" for i, x in enumerate(segs, 1))
         text = llm.chat(s.llm_model, SPEAKERS, numbered, 0.1)
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-        raw = json.loads(text[text.index("{"): text.rindex("}") + 1])
+        raw = first_json(text, "{")
     except Exception as e:  # noqa: BLE001
         log(f"  speaker detection failed ({e}); everything is S1")
         return None
@@ -632,7 +1187,7 @@ def make_pieces(segments, regions=None):
         pieces = []
         for w in words:
             k = region_of(w)
-            if pieces and pieces[-1]["_r"] == k:
+            if pieces and pieces[-1]["_r"] == k and not w.get("turn"):     # turn: captions marked a new speaker
                 pieces[-1]["text"] += " " + w["word"].strip()
                 pieces[-1]["end"] = max(pieces[-1]["end"], w["end"])
             else:
@@ -815,7 +1370,19 @@ Give "say" only when the line has an Arabic name or term; "Allah" alone needs no
 
 Return ONLY a JSON array: [{"id": <id>, "en": "<English>", "say": "<the English with Arabic names and terms in quotes>"}]"""
 
-# Added to the task when "Keep dhikr in Arabic" is on (Settings.keep_dhikr): the dub plays the speaker's own Arabic
+# English lines carry a word budget for the time the speaker takes (FIRST_WPS), so most fit on the first voicing and
+# fit_lengths has little to shorten and voice again.
+BUDGET_TASK = """
+
+Each line ends with (~N words): about how many English words fit in the time the speaker takes to say it. The English
+is dubbed over him, so aim for that length (within 15%): drop filler and repetition when the Arabic is wordy, and
+follow his phrasing more closely when it is terse. The meaning always comes first: never drop a negation, a
+prohibition, an oath, a name or a glossary term to meet the count, and never add anything that is not in the Arabic."""
+FIRST_WPS = 3.2   # Higgs English, words per second of the speaker's time. Over 3,075 voiced lines (130 jobs, median
+                  # take 3.4 w/s, range 2.6-4.3 by speaker) a first translation at 3.2 left the fewest lines to redo;
+                  # the speaker's Arabic pace barely predicts the English pace (r = 0.26 per line).
+
+# Added to the task when "Recitation in the speaker's own voice" is on (Settings.keep_dhikr): the dub plays the speaker's own Arabic
 # for these formulas (cut from the original by word timings) and the subtitles show the meaning.
 DHIKR_TASK = """
 
@@ -824,7 +1391,9 @@ tahleel, takbeer, istighfar, hawqala, a dua, or a Quran verse he recites), it is
 Arabic is played there. Write each such formula in "en", where it is said, as {{<the Arabic words exactly as they
 appear in the line>|<their English meaning>}}, for example:
   Whoever says {{لا إله إلا الله والله أكبر|There is no god but Allah, and Allah is the Greatest}}, ...
-Only the formula goes inside the braces, never the narration around it ("he said", "whoever says", "these five").
+Only the formula goes inside the braces, never the narration around it ("he said", "whoever says", "these five",
+"one hundred times in a day"): {{...}} starts at the formula's first word, e.g.
+  Whoever says one hundred times in a day: {{لا إله إلا الله وحده لا شريك له|There is no god but Allah alone, without partner}}
 A formula split across two lines is marked in each line for the words that line has. Honorifics after a name
 (صلى الله عليه وسلم, رضي الله عنه) are not dhikr: translate them as usual. Copy the same {{...}} into "say"."""
 
@@ -976,31 +1545,56 @@ def _ytdlp():
     return cmd
 
 
+CAPTION_KINDS = {"creator": "the creator's captions", "auto": "the platform's automatic captions"}
+
+
 def fetch_captions(job: Job, log=print):
-    """The video's own Arabic captions, if its page has any: the uploader's first, else the platform's automatic
-    ones (X's are good; YouTube's automatic Arabic is weaker). Saved as work/cap_<kind>.<lang>.vtt and noted in
-    job.data["captions"] ({"file", "kind"} or None once tried). Proofread uses them as a second opinion: Sonnet
-    settles each word where they and the recogniser disagree. Arabic -> English videos only."""
+    """The video's own captions in the spoken language, if its page has any: the uploader's ("creator") and the
+    platform's automatic ones ("auto"; X's are good, YouTube's automatic Arabic is weaker). yt-dlp keeps the two
+    apart (subtitles / automatic_captions). Each is saved as work/cap_<kind>.<lang>.vtt and noted in
+    job.data["caption_tracks"] ({kind: file or None}); job.data["captions"] ({"file", "kind"} or None) is the
+    preferred one, creator first. They can be the transcript (job.data["transcript_source"]) and, for Arabic,
+    proofread uses one as a second opinion: Sonnet settles each word where it and the recogniser disagree."""
     url = job.data.get("source_url")
-    if "captions" in job.data or not url or not direction(job).startswith("ar-"):
+    if "caption_tracks" in job.data or not url:
         return job.data.get("captions")
-    found = None
-    for kind, flag in (("creator", "--write-subs"), ("auto", "--write-auto-subs")):
+    lang = direction_codes(direction(job))[0]
+    tracks = {}
+    for kind, flag, langs in (("creator", "--write-subs", f"{lang},{lang}-.*"),
+                              ("auto", "--write-auto-subs", f"{lang}-orig,{lang}")):
         try:
-            subprocess.run(_ytdlp() + ["--skip-download", "--no-playlist", flag, "--sub-langs", "ar-orig,ar",
+            subprocess.run(_ytdlp() + ["--skip-download", "--no-playlist", flag, "--sub-langs", langs,
                                        "--sub-format", "vtt", "-o", str(job.path("work", f"cap_{kind}")) + ".%(ext)s", url],
                            capture_output=True, timeout=180)
         except Exception as e:  # noqa: BLE001 - captions are a bonus
             log(f"  couldn't fetch captions ({str(e)[:80]})")
             break
-        files = sorted(job.dir.glob(f"work/cap_{kind}.*.vtt"), key=lambda f: "ar-orig" not in f.name)
-        if files:
-            found = {"file": files[0].relative_to(job.dir).as_posix(), "kind": kind}
-            break
-    job.data["captions"] = found
+        files = sorted(job.dir.glob(f"work/cap_{kind}.*.vtt"), key=lambda f: "-orig" not in f.name)
+        if job.data.get("clip"):                         # only part of the video was downloaded
+            for f in files:
+                clip_vtt(f, *job.data["clip"])
+        tracks[kind] = files[0].relative_to(job.dir).as_posix() if files else None
+    found = next(({"file": tracks[k], "kind": k} for k in ("creator", "auto") if tracks.get(k)), None)
+    job.data["caption_tracks"], job.data["captions"] = tracks, found
     job.save()
-    log(f"Captions on the video: {found['kind']} ({found['file']})" if found else "No Arabic captions on the video")
+    have = [CAPTION_KINDS[k] for k in ("creator", "auto") if tracks.get(k)]
+    log("Captions on the video: " + " and ".join(have) if have else f"No {LANGUAGES.get(lang, {}).get('name', lang)} captions on the video")
     return found
+
+
+def caption_file(job: Job, kind):
+    """The saved caption file of this kind (creator / auto), or None."""
+    f = (job.data.get("caption_tracks") or {}).get(kind)
+    if not f and (job.data.get("captions") or {}).get("kind") == kind:    # jobs from before caption_tracks
+        f = job.data["captions"]["file"]
+    return job.dir / f if f and (job.dir / f).exists() else None
+
+
+def transcript_captions(job: Job):
+    """(kind, file) when this video's transcript is to come from its own captions, else (None, None)."""
+    kind = job.data.get("transcript_source")
+    f = caption_file(job, kind) if kind in CAPTION_KINDS else None
+    return (kind, f) if f else (None, None)
 
 
 def _vtt_seconds(t):
@@ -1008,14 +1602,29 @@ def _vtt_seconds(t):
     return int(h) * 3600 + int(m) * 60 + float(sec.replace(",", "."))
 
 
-def caption_cues(job: Job):
-    """[(start, end, text)] from the video's caption file. Handles X's word-timed captions and YouTube's rolling
-    automatic captions (each cue repeats the previous line: only the new line is kept)."""
-    cap = job.data.get("captions")
-    if not cap or not (job.dir / cap["file"]).exists():
-        return []
-    blocks = (job.dir / cap["file"]).read_text(encoding="utf-8", errors="replace").replace("\r", "").split("\n\n")
-    cues, prev = [], []
+def clip_vtt(path, start, end):
+    """Rewrite a whole video's caption file for the part start..end (seconds) that was downloaded: the cues outside
+    it dropped, every time (cue and inline word times) counted from the part's start."""
+    def shift(m):
+        x = min(max(_vtt_seconds(m.group(0)), start), end) - start
+        return f"{int(x // 3600):02d}:{int(x % 3600 // 60):02d}:{x % 60:06.3f}"
+    blocks = re.split(r"\n[ \t]*\n", path.read_text(encoding="utf-8"))
+    keep = [blocks[0]]                                   # the WEBVTT header
+    for b in blocks[1:]:
+        m = re.search(r"([\d:.,]+)\s+-->\s+([\d:.,]+)", b)
+        if m and (_vtt_seconds(m.group(2)) <= start or _vtt_seconds(m.group(1)) >= end):
+            continue
+        keep.append(re.sub(r"(?:\d+:)?\d{2}:\d{2}[.,]\d{3}", shift, b) if m else b)
+    path.write_text("\n\n".join(keep) + "\n", encoding="utf-8")
+
+
+def _caption_lines(path):
+    """[(start, end, raw line)] of a VTT file, each line once: YouTube's rolling automatic captions repeat the
+    previous line in every cue, so only the new line is kept. The raw line keeps its inline <00:00:01.234> word
+    times; HTML entities (&gt;&gt; = a new speaker) are decoded."""
+    import html
+    blocks = pathlib.Path(path).read_text(encoding="utf-8", errors="replace").replace("\r", "").split("\n\n")
+    out, prev = [], []
     for b in blocks:
         lines = b.strip().split("\n")
         k = next((i for i, x in enumerate(lines) if "-->" in x), None)
@@ -1023,16 +1632,97 @@ def caption_cues(job: Job):
             continue
         a, z = [x.strip().split(" ")[0] for x in lines[k].split("-->")]
         t0, t1 = _vtt_seconds(a), _vtt_seconds(z)
-        text = [re.sub(r"<[^>]+>", "", x).strip() for x in lines[k + 1:]]
-        text = [x for x in text if x]
+        raw = [html.unescape(x).strip() for x in lines[k + 1:]]
+        raw = [x for x in raw if re.sub(r"<[^>]+>", "", x).strip()]
+        text = [re.sub(r"<[^>]+>", "", x).strip() for x in raw]
         if t1 - t0 < 0.05:                        # YouTube's 10 ms carry-over cues
             prev = text
             continue
-        new = [x for x in text if x not in prev]
+        out += [(t0, t1, r) for r, x in zip(raw, text) if x not in prev]
         prev = text
-        if new:
-            cues.append((t0, t1, " ".join(new)))
+    return out
+
+
+def caption_cues(job: Job, path=None):
+    """[(start, end, text)] from the video's caption file (the preferred one unless `path` is given). Handles X's
+    word-timed captions and YouTube's rolling automatic captions."""
+    cap = job.data.get("captions")
+    path = path or (job.dir / cap["file"] if cap else None)
+    if not path or not pathlib.Path(path).exists():
+        return []
+    cues = []
+    for t0, t1, raw in _caption_lines(path):
+        text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>|^>>\s*", "", raw)).strip()
+        if cues and cues[-1][:2] == (t0, t1):     # two new lines in one cue
+            cues[-1] = (t0, t1, cues[-1][2] + " " + text)
+        else:
+            cues.append((t0, t1, text))
     return cues
+
+
+def captions_transcript(path):
+    """The video's captions in the recogniser's shape: {"segments": [{start, end, text, words, turn}], "language",
+    "word_times"}. One segment per caption line; "turn" marks a line YouTube began with ">>" (a new speaker).
+    Automatic captions carry each word's start (<00:00:01.234>), so words get real times (word_times True);
+    an uploader's captions only have the cue's times, shared out among its words by length."""
+    groups = []                                    # the new lines of one cue together
+    for t0, t1, raw in _caption_lines(path):
+        if groups and groups[-1][:2] == (t0, t1):
+            groups[-1][2].append(raw)
+        else:
+            groups.append((t0, t1, [raw]))
+    segments, timed = [], False
+    for n, (t0, t1, raws) in enumerate(groups):
+        # the cue runs until the next one starts (rolling cues end when the next line is already showing)
+        end = min(t1, groups[n + 1][0]) if n + 1 < len(groups) and groups[n + 1][0] > t0 else t1
+        toks = []                                  # [word, start or None, starts a new speaker]
+        for raw in raws:
+            turn = raw.lstrip().startswith(">>")
+            parts = re.split(r"<(\d+:\d+:\d+\.\d+|\d+:\d+\.\d+)>", re.sub(r"^\s*>>\s*", "", raw))  # text, time, text…
+            for k in range(0, len(parts), 2):
+                at = _vtt_seconds(parts[k - 1]) if k else None
+                for w in re.sub(r"<[^>]+>", "", parts[k]).split():
+                    toks.append([w, at, turn])
+                    at, turn = None, False
+        if not toks:
+            continue
+        timed = timed or any(t[1] is not None for t in toks[1:])
+        toks[0][1] = t0 if toks[0][1] is None else toks[0][1]
+        i = 0
+        while i < len(toks):                       # words without a time: shared out by length to the next timed one
+            j = i + 1
+            while j < len(toks) and toks[j][1] is None:
+                j += 1
+            z = toks[j][1] if j < len(toks) else end
+            total = sum(len(t[0]) for t in toks[i:j]) or 1
+            at = toks[i][1]
+            for t in toks[i:j]:
+                t[1] = at
+                at += (z - toks[i][1]) * len(t[0]) / total
+            i = j
+        for k, (w, a, turn) in enumerate(toks):
+            word = {"word": " " + w, "start": round(a, 3),
+                    "end": round(max(a, toks[k + 1][1] if k + 1 < len(toks) else end), 3)}
+            if turn or k == 0:
+                segments.append({"start": word["start"], "words": [], "turn": turn})
+                word["turn"] = turn
+            segments[-1]["words"].append(word)
+    for seg in segments:
+        seg["end"] = seg["words"][-1]["end"]
+        seg["text"] = " ".join(w["word"].strip() for w in seg["words"])
+    return {"segments": segments, "language": None, "word_times": timed, "processing_seconds": 0}
+
+
+def second_opinion_cues(job: Job, log=print):
+    """Caption cues to settle the transcript against: never the captions the transcript itself came from (the
+    other kind if there is one, else nothing)."""
+    fetch_captions(job, log)
+    used = (job.data.get("asr_model") or "").split("captions:")[-1] if str(job.data.get("asr_model")).startswith("captions:") else None
+    for kind in ("creator", "auto"):
+        f = caption_file(job, kind) if kind != used else None
+        if f:
+            return caption_cues(job, f)
+    return []
 
 
 def captions_for(cues, u, pad=0.3):
@@ -1089,7 +1779,7 @@ def _ask_json(llm, model, system, user, job, s: Settings, tries=3):
     for k in range(tries):
         text = re.sub(r"<think>.*?</think>", "", llm.chat(model, system, user, s.temperature), flags=re.S)
         try:
-            return json.loads(text[text.index("["): text.rindex("]") + 1])
+            return first_json(text, "[")
         except ValueError:
             try:
                 arr = _lenient_json(text)
@@ -1137,9 +1827,16 @@ def _group_sentences(job: Job, s: Settings, model, log):
             log(f"  the model made a {longest:.0f} s block, far longer than a sentence; keeping the pause-based lines")
             return False
         blocks += arr
+    runs = []        # one speaker per line, whatever the model grouped: it joins a question and its one-word answer
+    for o in blocks:                          # into one "thought" (job 20261026-115743: «هل يغدر؟ لا.» as one line)
+        for k, i in enumerate(o["pieces"]):
+            p = by_id[int(i)]
+            if k and runs[-1][-1]["speaker"] == p["speaker"]:
+                runs[-1].append(p)
+            else:
+                runs.append([p])
     units = []
-    for n, o in enumerate(blocks, 1):
-        ps = [by_id[int(i)] for i in o["pieces"]]
+    for n, ps in enumerate(runs, 1):
         ar_asr = _end_sentence(" ".join(p["text"] for p in ps))
         units.append({"id": n, "start": round(ps[0]["start"], 2), "end": round(ps[-1]["end"], 2), "speaker": ps[0]["speaker"],
                       "ar": ar_asr, "ar_asr": ar_asr, "ar_in": ar_asr, "ar_proofed": ar_asr, "proof_note": "",
@@ -1181,7 +1878,7 @@ def proofread(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     if s.proofread_arabic or s.tashkeel:
         gpu_for_llm(s, model, log)
         llm = ChatLLM.for_settings(s)
-        cues = caption_cues(job) if s.proofread_arabic and fetch_captions(job, log) else []
+        cues = second_opinion_cues(job, log) if s.proofread_arabic else []
         system = (s.proof_prompt.strip() or PROOF_PROMPT) + "\n\n" + proof_task(s, False) + ("\n\n" + SETTLE_TASK if cues else "")
         if cues:
             log(f"Settling against the video's captions ({len(cues)} cues) with {model}")
@@ -1224,7 +1921,9 @@ def proofread(job: Job, s: Settings, log=print, on_stage=_noop_stage):
                 if not u.pop("_got", False):
                     u["ar"] = u["ar_proofed"] = u["ar_in"]
                     u["proof_note"] = "The model didn't return this line; it is left as it was."
-    if s.free_vram_between_stages or is_local(model):
+    # The same local model translating next stays loaded (no 5 s unload + reload between the steps); a proofread run on
+    # its own leaves it for the next step, and the dub frees it (free_local_llm)
+    if model != s.llm_model and (s.free_vram_between_stages or is_local(model)):
         ChatLLM.for_settings(s).unload()
     changed = sum(1 for u in job.units if _skeleton(u.get("ar_in") or u["ar_asr"]) != _skeleton(u["ar"]))
     dia = sum(1 for u in job.units if _DIACRITICS.search(u["ar"]) and not _DIACRITICS.search(u.get("ar_in") or ""))
@@ -1257,7 +1956,12 @@ def translate(job: Job, s: Settings, glossary=None, log=print, only_ids=None, on
     elif target_language(direction(job)) not in ("en", "ar"):        # Spanish, Urdu, Portuguese, German, Chinese …
         system = target_translation_prompt(target_language(direction(job)), s.keep_dhikr, s.style_notes)
     else:
-        system = EN_AR_PROMPT if to_arabic else system_prompt(s, TASK_LINES + (DHIKR_TASK if s.keep_dhikr else ""))
+        system = EN_AR_PROMPT if to_arabic else system_prompt(s, TASK_LINES + (DHIKR_TASK if s.keep_dhikr else "")
+                                                               + BUDGET_TASK)
+    budget = {}
+    if target_language(direction(job)) == "en":
+        budget = {u["id"]: max(3, round(min(u["end"] - u["start"], slot_of(job, u) * 0.95) * FIRST_WPS))
+                  for u in job.units}
     todo = [u for u in job.units if only_ids is None or u["id"] in only_ids]
     by_id = {u["id"]: u for u in job.units}
     size = len(todo) if len(todo) <= 60 else s.lines_per_request      # a short video goes in one request
@@ -1266,10 +1970,16 @@ def translate(job: Job, s: Settings, glossary=None, log=print, only_ids=None, on
         prev = [u for u in job.units if u["id"] < batch[0]["id"]][-3:]
         context = ("Previous lines, for context only (do not return them):\n" +
                    "\n".join(u["ar"] for u in prev) + "\n\n") if prev else ""
-        user = context + "Lines:\n" + "\n".join(_line_prompt(u) for u in batch)
+        user = context + "Lines:\n" + "\n".join(
+            _line_prompt(u) + (f"  (~{budget[u['id']]} words)" if u["id"] in budget else "") for u in batch)
         log(f"Translating lines {batch[0]['id']}-{batch[-1]['id']} with {s.llm_model}…")
-        for o in _ask_json(llm, s.llm_model, system, user, job, s):
-            u = by_id.get(int(o.get("id", -1)))
+        reply = _ask_json(llm, s.llm_model, system, user, job, s)
+        ids = [str(o.get("id", "")).strip() for o in reply]
+        in_order = len(reply) == len(batch) and not all(i.isdigit() and int(i) in by_id for i in ids)
+        for n, o in enumerate(reply):
+            # A model that writes the speaker tag as the id ("S1": Gemma 4 26B IQ4_XS) but returns every line, in
+            # order, still has each line's translation: take them in order
+            u = batch[n] if in_order else (by_id.get(int(ids[n])) if ids[n].isdigit() else None)
             if not u:
                 continue
             en = str(o.get("ar" if to_arabic else "en") or "").strip()   # the dubbed text, whichever language
@@ -1320,35 +2030,96 @@ Keep the meaning exactly: every negation, prohibition, oath ("by Allah") and glo
 Drop filler and repetition first. Do not add anything. Return ONLY a JSON array: [{"id": <id>, "en": "<shorter>"}, ...]"""
 
 
+LENGTHEN = """You rewrite English dubbing lines so that, spoken at a natural pace, they fill the time the speaker takes.
+The English is too terse: the speaker is still talking on screen after it ends. Bring back what the translation
+compressed away from the Arabic: the speaker's repetitions, emphasis, rhetorical questions, forms of address and
+connecting words, so the English follows the Arabic phrase by phrase. Where the speaker hesitates or repeats himself
+("إذا... إذا... إذا تغير", "التي التي التي"), the English does too ("if... if... if it changes", "that, that you").
+Keep the meaning exactly: every negation, prohibition, oath ("by Allah") and glossary term must survive.
+Never add facts, examples, names or opinions that are not in the Arabic. Use close to the word count given (within 10%).
+Return ONLY a JSON array: [{"id": <id>, "en": "<fuller line>"}, ...]"""
+
+
 def shorten(job: Job, s: Settings, ids, log=print, words_per_second=2.6, glossary=None, budgets=None, model=None):
     """Ask the translation model for tighter English on the given lines (the reviewer then checks them).
     budgets: optional {line id: max words}; otherwise estimated from the line's duration.
     model: defaults to the model that translated this job, so re-voicing never needs the panel's current pick."""
+    budgets = {u["id"]: (budgets or {}).get(u["id"]) or max(3, int((u["end"] - u["start"]) * words_per_second * s.max_speedup))
+               for u in job.units if u["id"] in ids}
+    _rewrite(job, s, budgets, SHORTEN, "max {} words", "Shortening", "shortened", log, glossary, model)
+
+
+def lengthen(job: Job, s: Settings, budgets, log=print, glossary=None, model=None):
+    """Fuller English for lines that end while the speaker is still talking. budgets: {line id: about N words}."""
+    _rewrite(job, s, budgets, LENGTHEN, "about {} words", "Writing fuller English for", "fuller", log, glossary, model)
+
+
+def first_json(text, opener="["):
+    """The first complete JSON value in a model's reply that starts with `opener`. Taking everything from the first
+    bracket to the last one broke when the reply went on after the JSON with more brackets (a note, a second list):
+    "Extra data: line 3 column 1" stopped the English dub of job 20261027-123453 while shortening lines."""
+    dec, i = json.JSONDecoder(), text.find(opener)
+    while i != -1:
+        try:
+            return dec.raw_decode(text, i)[0]
+        except json.JSONDecodeError:
+            i = text.find(opener, i + 1)
+    raise ValueError(f"no JSON {opener}…{']' if opener == '[' else '}'} in the model's reply: {text[:200]}")
+
+
+def id_en_pairs(text):
+    """[{id, en}] read one object at a time from a reply that isn't valid JSON: a line with its own unescaped quote
+    marks ("en":"He said "go to him"") breaks the whole array (job 20261027-123453, 45 lines being shortened). Each
+    "en" value runs to the quote that closes its object, so quotes inside it are kept."""
+    return [{"id": int(m.group(1)), "en": m.group(2).replace('\\"', '"')}
+            for m in re.finditer(r'\{\s*"id"\s*:\s*"?(\d+)"?\s*,\s*"en"\s*:\s*"(.*?)"\s*\}', text, re.S)]
+
+
+# Lines per shortening / lengthening request. 57 lines in one request to claude-sonnet-5-5 used its whole output
+# allowance before any text came back ("stop reason: max_tokens", job 20261027-123453, a 33-minute talk).
+REWRITE_BATCH = 20
+
+
+def _rewrite(job: Job, s: Settings, budgets, task, budget_note, verb, adjective, log, glossary, model):
     model = model or job.data.get("translation_model") or s.llm_model
-    gpu_for_llm(s, model, log)
-    llm = ChatLLM.for_settings(s)
-    todo = [u for u in job.units if u["id"] in ids and u["en"].strip()]
+    todo = [u for u in job.units if u["id"] in budgets and u["en"].strip()]
     if not todo:
         return
+    if len(todo) > REWRITE_BATCH:          # a long talk: in batches, so no single reply runs out of room
+        log(f"{verb} {len(todo)} line(s) with {model}, {REWRITE_BATCH} at a time…")
+        quiet = lambda m, **kw: None if m.startswith(verb) else log(m, **kw)
+        for k in range(0, len(todo), REWRITE_BATCH):
+            ids = {u["id"] for u in todo[k:k + REWRITE_BATCH]}
+            _rewrite(job, s, {i: b for i, b in budgets.items() if i in ids}, task, budget_note, verb, adjective,
+                     quiet, glossary, model)
+        return
+    gpu_for_llm(s, model, log)
+    llm = ChatLLM.for_settings(s)
     lines = []
     for u in todo:
-        budget = (budgets or {}).get(u["id"]) or max(3, int((u["end"] - u["start"]) * words_per_second * s.max_speedup))
         source_name, target_name = DIRECTIONS[direction(job)]
-        lines.append(f'{u["id"]}. (max {budget} words) {source_name}: {u["ar"]}\n   {target_name}: {u["en"]}')
-    log(f"Shortening {len(todo)} line(s) with {model}…")
+        lines.append(f'{u["id"]}. ({budget_note.format(budgets[u["id"]])}) {source_name}: {u["ar"]}\n   {target_name}: {u["en"]}')
+    log(f"{verb} {len(todo)} line(s) with {model}…")
     gl = "\n".join(f"- «{t['ar']}» = {' / '.join(t['en'])}" for t in (glossary or [])
                    if any(t["ar"] in u["ar"] for u in todo))
-    system = SHORTEN + ("\nUse these exact renderings when the term appears:\n" + gl if gl else "")
+    system = task + ("\nUse these exact renderings when the term appears:\n" + gl if gl else "")
     if direction(job) == "ar-fr":
         system = system.replace("English dubbing lines", "French dubbing lines") + "\nThe lines are in French: keep them in French."
     elif target_language(direction(job)) != "en":
         target = target_language(direction(job))
         name = "Brazilian Portuguese" if target == "pt" else LANGUAGES[target]["name"]
-        system = SHORTEN.replace("English dubbing lines", f"{name} dubbing lines")
-        system += f"\nKeep the shortened text in {name}, preserving its script, Islamic terms and any {{{{Arabic|meaning}}}} markers."
+        system = task.replace("English dubbing lines", f"{name} dubbing lines")
+        system += f"\nKeep the {adjective} text in {name}, preserving its script, Islamic terms and any {{{{Arabic|meaning}}}} markers."
     text = llm.chat(model, system, "\n".join(lines), 0.2)
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    arr = json.loads(text[text.index("["): text.rindex("]") + 1])
+    job.path("work", "rewrite_reply.txt").write_text(text, encoding="utf-8")      # the last reply, for a failure
+    try:
+        arr = first_json(text, "[")
+    except ValueError:
+        arr = id_en_pairs(text)
+        if not arr:
+            raise
+        log(f"  the reply wasn't clean JSON; read {len(arr)} of {len(todo)} line(s) from it one by one")
     by_id = {u["id"]: u for u in todo}
     for o in arr:
         u = by_id.get(int(o["id"]))
@@ -1372,7 +2143,7 @@ def words(t):
 CLONE_MAX_S = 18.0      # IndexTTS / Chatterbox copy a voice best from ~15-20 s of clean speech
 
 
-def clone_reference(job: Job, speaker, max_total=CLONE_MAX_S):
+def clone_reference(job: Job, speaker, max_total=CLONE_MAX_S, src=None):
     """The speaker's own voice for cloning: the 2-3 cleanest lines (fewest words Whisper was unsure of), each
     trimmed of silence and joined with short pauses, up to 18 s. Several lines average out a cough or echo
     in any one of them. Returns (wav path, Arabic text of the lines)."""
@@ -1395,9 +2166,10 @@ def clone_reference(job: Job, speaker, max_total=CLONE_MAX_S):
             break
         part = job.path("work", f"ref_part_{speaker}_{i}.wav")
         end = min(u["end"], u["start"] + max_total - total)
-        ffmpeg("-i", job.path("work", "audio24k.wav"), "-ss", u["start"], "-to", end, "-af", trim, "-ar", SR, part)
+        source = src or job.path("work", "audio24k.wav")
+        ffmpeg("-i", source, "-ss", u["start"], "-to", end, "-af", trim, "-ar", SR, part)
         if not part.exists() or sf.info(part).duration < 1.5:     # trimming ate this one (quiet line): take it whole
-            ffmpeg("-i", job.path("work", "audio24k.wav"), "-ss", u["start"], "-to", end, "-ar", SR, part)
+            ffmpeg("-i", source, "-ss", u["start"], "-to", end, "-ar", SR, part)
         w, _ = sf.read(part, dtype="float32")
         part.unlink(missing_ok=True)
         if w.ndim > 1:
@@ -1419,15 +2191,9 @@ ANCHOR_TEXT = ("In the name of Allah, the Most Merciful. Knowledge is a light th
                "given more, and whoever turns back will find that the door is still open.")
 
 
-def speaker_clean(job: Job, s: Settings, speaker, log=print):
-    """Up to 18 s of the speaker's own voice with music and room sound removed (Demucs vocals), from their
-    longest lines. Used as the timbre target for voice conversion. None when the speaker barely speaks."""
-    out = job.path("work", f"speaker_clean_{speaker}.wav")
-    if out.exists():
-        return out
-    lines = sorted((u for u in job.units if u["speaker"] == speaker), key=lambda u: -(u["end"] - u["start"]))
-    if sum(u["end"] - u["start"] for u in lines) < 3.0:
-        return None
+def separated_vocals(job: Job, s: Settings, log=print):
+    """work/vocals44.wav: the original's voice with music and room sound removed (Demucs), made once per video.
+    None when the separator isn't installed or fails."""
     vocals = job.path("work", "vocals44.wav")
     if not vocals.exists() and pathlib.Path(s.cleaner_python).exists():
         log("Separating the speaker's voice for the voice sample…")
@@ -1440,7 +2206,38 @@ def speaker_clean(job: Job, s: Settings, speaker, log=print):
         flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
         subprocess.run(cmd, capture_output=True, creationflags=flags)
         mix.unlink(missing_ok=True)
-    src = vocals if vocals.exists() else job.path("work", "audio24k.wav")
+    return vocals if vocals.exists() else None
+
+
+def voice_source(job: Job, s: Settings, log=print):
+    """Where the clone's voice samples come from. With "Clean the speaker's voice sample" on: the voice-only copy
+    (work/vocals24k.wav), so Higgs has no music to copy. It copies its whole sample, background included, and a
+    nasheed under the speaker came out of the takes as a garbled melody 15-20 dB under the voice (job
+    20261024-021350, 3 of 4 takes). Otherwise the original audio as it is."""
+    raw = job.path("work", "audio24k.wav")
+    if not s.clean_reference:
+        return raw
+    out = job.path("work", "vocals24k.wav")
+    if out.exists():
+        return out
+    vocals = separated_vocals(job, s, log)
+    if vocals is None:
+        return raw
+    ffmpeg("-i", vocals, "-ac", "1", "-ar", str(SR), out)
+    return out if out.exists() else raw
+
+
+def speaker_clean(job: Job, s: Settings, speaker, log=print):
+    """Up to 18 s of the speaker's own voice with music and room sound removed (Demucs vocals), from their
+    longest lines. Used as the timbre target for voice conversion. None when the speaker barely speaks."""
+    out = job.path("work", f"speaker_clean_{speaker}.wav")
+    if out.exists():
+        return out
+    lines = sorted((u for u in job.units if u["speaker"] == speaker), key=lambda u: -(u["end"] - u["start"]))
+    if sum(u["end"] - u["start"] for u in lines) < 3.0:
+        return None
+    vocals = separated_vocals(job, s, log)
+    src = vocals or job.path("work", "audio24k.wav")
     trim = ("silenceremove=start_periods=1:start_threshold=-45dB,areverse,"
             "silenceremove=start_periods=1:start_threshold=-45dB,areverse")
     pieces, total = [], 0.0
@@ -1555,37 +2352,86 @@ def hear_tone(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     log(f"  heard {len(heard)} line(s)")
 
 
+HIGGS_MIN_S_PER_WORD = 0.2     # a take faster than 5 words/s stopped early: job x_com_20261027-153957 line 6,
+                               # 24 words voiced in 2.9 s, ending at the first "?" and leaving out the second sentence
+
+
 def _higgs(url, text, voice_ref, ref_text, seed, tries=4, log=None):
     """Higgs Audio 3 through audio.cpp's server. Higgs now and then never ends a line (it runs to its token
-    limit, or babbles far past the text), so such a take is retried with another seed."""
+    limit, or babbles far past the text), or ends it early, at the first sentence's full stop or question mark:
+    such a take is retried with another seed."""
     import io
     import requests
     words = max(1, len(text.split()))
+    cjk = len(re.findall(r"[぀-ヿ㐀-鿿]", text))
+    if cjk:            # Chinese has no spaces: a whole line was "1 word", every take over 4 s rejected as babbling
+        words = max(words, round(cjk / 2))             # ~2 characters per English-word of speaking time
+    short = HIGGS_MIN_S_PER_WORD * words if words >= 6 else 0.0
     last, best = "", None
+    body = {"model": "higgs", "input": text,
+            "voice_ref": {"type": "path", "path": pathlib.Path(voice_ref).resolve().as_posix()}, "reference_text": ref_text}
+    if words > 40:     # the server's 2048 frames ran out on a 28 s Urdu line, every try (youtube_com_20261029-000850)
+        body["options"] = {"max_tokens": 3072}
     for k in range(tries):
-        r = requests.post(f"{url}/v1/audio/speech", timeout=900, json={
-            "model": "higgs", "input": text, "seed": seed + 101 * k,
-            "voice_ref": {"type": "path", "path": pathlib.Path(voice_ref).resolve().as_posix()}, "reference_text": ref_text})
+        r = requests.post(f"{url}/v1/audio/speech", timeout=900, json={**body, "seed": seed + 101 * k})
         if r.status_code < 400 and r.content[:4] == b"RIFF":
             d = sf.info(io.BytesIO(r.content)).duration
-            if d <= max(4.0, 0.75 * words):   # ~1.3 words/s or faster
+            if short <= d <= max(4.0, 0.75 * words):   # between ~1.3 and 5 words/s
                 return r.content
-            if best is None or d < best[0]:
-                best = (d, r.content)
-            last = "the take ran far longer than the text"
+            miss = short - d if d < short else d - max(4.0, 0.75 * words)
+            if best is None or miss < best[0]:
+                best = (miss, r.content)
+            last = "the take stopped early" if d < short else "the take ran far longer than the text"
             if log and k + 1 < tries:
-                log(f"    a take ran far longer than its text ({d:.0f} s for {words} words); voicing it again")
+                log(f"    a take {'stopped early' if d < short else 'ran far longer than its text'} "
+                    f"({d:.1f} s for {words} words); voicing it again")
         else:
             last = r.text[:300]
-    if best:      # every take ran long: keep the shortest rather than stop the whole dub
+    if best:      # every take missed: keep the closest rather than stop the whole dub
         return best[1]
     raise RuntimeError(f"higgs: no good take after {tries} tries ({last})")
+
+
+def _fish(url, text, voice_ref, ref_text, seed, instruction="", tries=4, log=None):
+    """Fish Audio's paid API (drama-3 by default): the voice sample is sent with each request (zero-shot, nothing is
+    saved to the Fish account) and the direction goes in square brackets before the line. Quote marks are taken out:
+    drama-3 read a closing quote after a name as more of the name ("Muhammad" came out "Mohammady").
+    Billed by the text sent: drama-3 is $50 per million UTF-8 bytes (~$1 for a 150-line sermon)."""
+    import time
+    import ormsgpack
+    import requests
+    from .engines import fish_config
+    key, model = fish_config()
+    text = re.sub(r"\s+", " ", re.sub(r"[\"“”«»]", "", text)).strip()
+    if instruction:
+        text = f"[{instruction.strip().strip('[]')}] {text}"
+    body = ormsgpack.packb({"text": text, "references": [{"audio": pathlib.Path(voice_ref).read_bytes(), "text": ref_text or ""}],
+                            "format": "wav", "sample_rate": SR, "latency": "normal", "seed": seed})
+    last = ""
+    for k in range(tries):
+        try:
+            r = requests.post(f"{url}/v1/tts", data=body, timeout=300, headers={
+                "Authorization": f"Bearer {key}", "Content-Type": "application/msgpack", "model": model})
+        except requests.RequestException as e:
+            last = str(e)
+        else:
+            if r.status_code < 400 and r.content[:4] == b"RIFF":
+                return r.content
+            last = f"{r.status_code} {r.text[:200]}"
+            if r.status_code in (401, 402, 403):           # bad key or no credit: retrying won't help
+                raise RuntimeError(f"Fish Audio refused the request ({last}). Check the key and API credit at fish.audio.")
+        if log and k + 1 < tries:
+            log(f"    Fish Audio didn't answer ({last[:120]}); trying again")
+        time.sleep(2 * (k + 1))
+    raise RuntimeError(f"fish: no take after {tries} tries ({last})")
 
 
 def _expressive(url, engine, text, v, voice_ref, emo_ref, seed, ref_text="", instruction="", log=None):
     import requests
     if engine == "higgs":
         return _higgs(url, text, voice_ref, ref_text, seed, log=log)
+    if engine == "fish":
+        return _fish(url, text, voice_ref, ref_text, seed, instruction, log=log)
     files = {"ref_audio": open(voice_ref, "rb")}
     if emo_ref:
         files["emo_audio"] = open(emo_ref, "rb")
@@ -1597,6 +2443,8 @@ def _expressive(url, engine, text, v, voice_ref, emo_ref, seed, ref_text="", ins
             data["language"] = v["lang"]                # e.g. "ar": the Multilingual model
         if engine == "breeze":
             data.update(ref_text=ref_text, instruction=instruction)
+        if engine == "omnivoice":
+            data.update(ref_text=ref_text, language=v.get("lang") or "en")
         r = requests.post(f"{url}/tts", data=data, files=files, timeout=900)
     finally:
         for f in files.values():
@@ -1747,9 +2595,10 @@ def dhikr_span(job: Job, u, arabic, after=0.0):
     return words[best[1]]["start"], words[best[2]]["end"], before, after
 
 
-def original_slice(job: Job, t0, t1):
-    """The original (cleaned) voice from t0 to t1 as it is, with 15 ms fades against clicks."""
-    src = job.path("work", "audio24k.wav")
+def original_slice(job: Job, t0, t1, src=None):
+    """The original (cleaned) voice from t0 to t1 as it is, with 15 ms fades against clicks. src: another
+    recording of the same timeline (the voice-only copy for voice samples)."""
+    src = src or job.path("work", "audio24k.wav")
     info = sf.info(src)
     a, _ = sf.read(src, dtype="float32", start=max(0, int(t0 * info.samplerate)), stop=int(t1 * info.samplerate))
     if a.ndim > 1:
@@ -1856,6 +2705,10 @@ def split_dhikr(job: Job, log=print):
     its own. A formula that can't be found stays in its line and its meaning is voiced."""
     out, changed = [], False
     for u in job.units:
+        if u.get("keep_original") and DHIKR_RE.search(u.get("en") or ""):
+            # a split recitation's English is its plain meaning; marks in it mean the line was translated again
+            # since, and the old flag would play the whole line (narration too) in Arabic
+            u.pop("keep_original")
         if u.get("keep_original") or not DHIKR_RE.search(u.get("en") or ""):
             out.append(("line", u))
             continue
@@ -2072,11 +2925,21 @@ def whispered_run(wav_bytes):
 # Voice match: Resemble VoiceEncoder similarity of a take to the speaker's own voice. On job 20261019-185523 good
 # Higgs clones scored 0.79-0.90 and the take that came out in another voice 0.63.
 VOICE_MATCH_MIN = 0.68
+LINE_ONLY_MAX_S = 20.0         # Chatterbox "strongest emotion": at most this much of the line's own audio
+LINE_ONLY_MIN_S = 2.5          # ... and a line shorter than this is too little to clone the voice from
+# "Follow each line's emotion", every engine: each line is voiced from that line's own Arabic alone, at its real
+# loudness, with its Arabic transcript. The blended sample (usual calm sample + the line's end, loudness matched) made
+# Fish average toward calm: the crying after 1:00 in job 20261027-190621 came out at the usual level; voiced from the
+# line alone it followed him (Manaf: "much better", run #13). Only a line too short to clone from gets the blend.
+LINE_MIN_S = 1.5
 LINE_REF_MAX_S = 10.0          # Higgs per-line reference: at most this much of the line's own audio
 VOICE_TAKES = 3
 
 
 FOREIGN_WORDS_MIN = 0.3     # share of a non-English line's words a take must be heard saying
+ENGLISH_WORDS_MIN = 0.6     # a take the language guess calls Arabic is still English if heard saying this much of its line
+WORDS_SAID_FLOOR = 0.5      # ... when no take reaches that, the fullest is kept if it said at least this much
+WORDS_SAID_MIN = 0.75      # share of its line's words a Latin-script take must be heard saying, or it left words out
 
 
 def language_words(text):
@@ -2122,10 +2985,27 @@ def letters_said(expected, heard):
     h = "".join(language_words(heard)).translate(_UR_FORMS)
     if len(e) < 8:              # too short to judge
         return 1.0
-    return difflib.SequenceMatcher(None, e, h).ratio() if h else 0.0
+    # autojunk off: over 200 letters it drops every common letter as "junk", and in Urdu that is nearly all of them
+    # (a 292-letter line said word for word scored 0.10; job youtube_com_20261029-000850 line 2)
+    return difflib.SequenceMatcher(None, e, h, autojunk=False).ratio() if h else 0.0
 
 
-RUN_ON_S = 2.0          # a take with this much voice after its line's last words keeps talking: cut there
+# Latin-script languages: the letters heard, in order, against the line's. Bosnian takes that said their line were
+# heard as "Allahom až, denem dalje postljedim…" (word match 11-33%, letters 0.69-0.78); the line's Arabic du'a heard
+# as Bosnian scored 0.41-0.42 (youtube_com_20261029-004716 line 1).
+LATIN_LETTERS_MIN = 0.6
+
+
+def latin_letters_said(expected, heard):
+    import difflib
+    e = "".join(_latin(w) for w in language_words(spoken(expected)))
+    h = "".join(_latin(w) for w in language_words(heard))
+    if len(e) < 8:
+        return 1.0
+    return difflib.SequenceMatcher(None, e, h, autojunk=False).ratio() if h else 0.0
+
+
+RUN_ON_S = 2.0         # a take with this much voice after its line's last words keeps talking: cut there
 RUN_ON_WORDS = 2        # ... or with this many words heard after a pause that aren't in the line
 RUN_ON_PAUSE_S = 0.5    # (a mishearing of the last words follows on at once; an echo or babble comes after a pause)
 RUN_ON_KEEP_S = 0.35    # ... keeping this much after the last word
@@ -2178,6 +3058,12 @@ def _cut_wav(wav_bytes, at):
     return buf.getvalue()
 
 
+def follows_line(v):
+    """Whether this voice is cloned line by line from each line's own audio (for its emotion): every engine, on
+    unless "Follow each line's emotion" is switched off."""
+    return v.get("follow_line", True) is not False
+
+
 class Voicer:
     """Voices lines with IndexTTS / Chatterbox / Breeze, preparing each speaker's voice sample once.
 
@@ -2196,7 +3082,7 @@ class Voicer:
         self.cleans, self.anchors = {}, {}
 
     def voice_of(self, u):
-        voice = self.s.voices.get(u["speaker"]) or next(iter(self.s.voices.values()))
+        voice = next(iter(self.s.voices.values()))      # one setting for every speaker; clone_of keeps each one's voice
         target = target_language(direction(self.job))
         voice_engine(target, voice.get("engine"))
         if voice.get("lang") != target:
@@ -2205,12 +3091,20 @@ class Voicer:
 
     def clone_of(self, u):
         if u["speaker"] not in self.clones:
-            self.clones[u["speaker"]] = clone_reference(self.job, u["speaker"])
+            self.clones[u["speaker"]] = clone_reference(self.job, u["speaker"], src=self.ref_source())
         return self.clones[u["speaker"]]
+
+    def ref_source(self):
+        """The audio the voice samples are cut from (voice_source): voice-only when the sample is to be clean."""
+        if not hasattr(self, "_ref_source"):
+            settings = getattr(self, "s", None)
+            self._ref_source = (voice_source(self.job, settings, getattr(self, "log", print)) if settings
+                                else self.job.path("work", "audio24k.wav"))
+        return self._ref_source
 
     def line_ref_path(self, u, base):
         """Reference caches follow the exact source span, audio and speaker sample."""
-        source = self.job.path("work", "audio24k.wav")
+        source = self.ref_source()
         stat = source.stat()
         signature = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
         cached = getattr(self, "_line_ref_source", None)
@@ -2242,7 +3136,7 @@ class Voicer:
                 if a.ndim > 1:
                     a = a.mean(axis=1)
                 t0 = max(u["start"], u["end"] - LINE_REF_MAX_S)
-                line = original_slice(self.job, t0, u["end"])
+                line = original_slice(self.job, t0, u["end"], src=self.ref_source())
                 if sr != SR:
                     line = np.interp(np.arange(0, len(line), SR / sr), np.arange(len(line)), line).astype(np.float32)
                 line = line * (np.sqrt((a ** 2).mean()) / max(1e-6, np.sqrt((line ** 2).mean())))   # same loudness
@@ -2254,6 +3148,21 @@ class Voicer:
         said = u["ar"] if t0 <= u["start"] else " ".join(
             w["word"].strip() for w in _asr_words(self.job) if t0 - 0.05 <= w["start"] < u["end"])   # the words in the cut
         return out, f"{base_text} {said or u['ar']}".strip()
+
+    def line_only_ref(self, u, min_s=None):
+        """Chatterbox "strongest emotion": the voice sample is this line's own original audio alone (its last
+        LINE_ONLY_MAX_S seconds, voice-only when the sample is to be clean), so the English carries that moment's
+        crying, urgency or softness. On the crying sermon (job 20261024-022025) this scored 8.1 on the emotion
+        measure against 3.6 for Higgs (original 10.6), voice match 0.83. A line too short to clone from uses the
+        blended sample instead."""
+        if u["end"] - u["start"] < (LINE_ONLY_MIN_S if min_s is None else min_s):
+            return self.line_ref(u)
+        src = self.ref_source()
+        a = max(u["start"], u["end"] - LINE_ONLY_MAX_S)
+        out = self.job.path("work", f"ref_lineonly_{u['id']:04d}_{a:.2f}_{u['end']:.2f}_{pathlib.Path(src).stem}.wav")
+        if not out.exists():
+            sf.write(out, original_slice(self.job, a, u["end"], src=src), SR)
+        return out, u["ar"]
 
     def clean_of(self, u):
         """The speaker's clean voice (timbre target), or their raw clone sample if it can't be separated."""
@@ -2281,8 +3190,8 @@ class Voicer:
         """(voice sample, emotion sample). plain: the usual sample even when the line's own would be used."""
         if v.get("voice") == "anchor":
             voice_ref, self.ref_text = self.anchor_of(u, v), ANCHOR_TEXT
-        elif v.get("voice") == "clone" and v.get("engine") == "higgs" and v.get("follow_line", True) and not plain:
-            voice_ref, self.ref_text = self.line_ref(u)
+        elif v.get("voice") == "clone" and follows_line(v) and not plain:
+            voice_ref, self.ref_text = self.line_only_ref(u, LINE_MIN_S)
         elif v.get("voice") == "clone":
             voice_ref, self.ref_text = self.clone_of(u)
         else:
@@ -2327,11 +3236,13 @@ class Voicer:
           voiced again with other seeds, up to VOICE_TAKES takes, and the take closest to the speaker is kept.
         self.last_sim is the kept take's voice match."""
         self.last_sim = None
+        if not self.s.check_takes:            # checks switched off: the first take is used as it comes
+            return self._take(u, seed, v, text)
         target = self.clone_of(u)[0] if v.get("voice") in ("clone", "anchor", "clone_neutral") else None
         check_lang = v.get("voice") == "clone"
-        follows = v.get("engine") == "higgs" and check_lang and v.get("follow_line", True)
+        follows = check_lang and follows_line(v)
         tries = (VOICE_TAKES if target else 1) + (1 if follows else 0)
-        best, last, least = None, None, None
+        best, last, least, fullest = None, None, None, None
         for k in range(tries):
             plain = follows and k == tries - 1
             try:
@@ -2354,7 +3265,16 @@ class Voicer:
                          f"{LANGUAGES[v.get('lang') or 'en']['name']} speech check; {action}")
                 continue
             if check_lang and (v.get("lang") or "en") in RUN_ON_LANGS:
-                cut = self.run_on(wav, v.get("lang") or "en", text or self.text_for(u, v)[0])
+                expected = text or self.text_for(u, v)[0]
+                heard = self.heard_words(wav, v.get("lang") or "en")
+                said = words_said(expected, " ".join(w for _s, _e, w in heard), v.get("lang") or "en") if heard is not None else 1.0
+                if fullest is None or said > fullest[0]:
+                    fullest = (said, wav)
+                if said < WORDS_SAID_MIN:
+                    self.log(f"  line {u['id']}: take {k + 1} left words out ({said:.0%} of the line heard); "
+                             "voicing it again")
+                    continue
+                cut = run_on_cut(wav, expected, heard) if heard else None
                 if cut:
                     self.log(f"  line {u['id']}: take {k + 1} kept talking after the line; cut at {cut:.1f}s")
                     wav = last = _cut_wav(wav, cut)
@@ -2379,21 +3299,35 @@ class Voicer:
                 break
             self.log(f"  line {u['id']}: take {k + 1} doesn't sound like the speaker (match {sim:.2f}), voicing it again")
         if best is None:
+            if least is None and fullest and fullest[0] >= WORDS_SAID_FLOOR:
+                # every take passed the language check but "left words out": on a long line the small checker
+                # hears a weak language (Bosnian) at 54-72% of good takes; Arabic repeated scores under 0.3
+                self.log(f"  line {u['id']}: kept the fullest take ({fullest[0]:.0%} of the line heard); check this line")
+                return fullest[1]
             if least is None and check_lang and v.get("lang") not in (None, "en", "ar", "fr"):
                 raise RuntimeError(f"Line {u['id']}: the voice did not produce a verified {LANGUAGES[v['lang']]['name']} "
                                    f"take after {tries} attempts. Retry this line.")
             self.log(f"  line {u['id']}: no clean take after {tries} tries; check this line")
-            return least[1] if least else last
+            return least[1] if least else fullest[1] if fullest else last
         self.last_sim = best[0]
         return best[1]
 
     def run_on(self, wav_bytes, lang, expected):
         """Where to cut the take if it keeps talking after its line (run_on_cut), else None. Never fails a dub."""
+        heard = self.heard_words(wav_bytes, lang)
+        return run_on_cut(wav_bytes, expected, heard) if heard else None
+
+    def heard_words(self, wav_bytes, lang):
+        """The checker's [(start, end, word)] for a take, or None when it can't tell (an older speech engine
+        without /lang, or a hiccup): the checks that use it then let the take through."""
         tmp = self.job.path("work", "runon_check.wav")
         tmp.write_bytes(wav_bytes)
         try:
-            return run_on_cut(wav_bytes, expected, self.sw.heard_words(tmp, lang))
-        except Exception:  # noqa: BLE001 - a safeguard: an older speech engine or a checker hiccup
+            return self.sw.heard_words(tmp, lang)
+        except Exception as e:  # noqa: BLE001 - a safeguard; never fail the dub over it
+            if not getattr(self, "_heard_warned", False):
+                self._heard_warned = True
+                self.log(f"  word check unavailable ({str(e)[:120]}); takes aren't checked for left-out words")
             return None
         finally:
             tmp.unlink(missing_ok=True)
@@ -2416,12 +3350,14 @@ class Voicer:
                 matched, need, what = letters_said(expected, heard), LETTERS_MIN[lang], "letter match"
             else:
                 matched, need, what = words_said(expected, heard, language=lang), FOREIGN_WORDS_MIN, "word match"
+                if matched < need and latin_letters_said(expected, heard) >= LATIN_LETTERS_MIN:
+                    matched = need      # the small checker misspells a weak language word by word (Bosnian)
             if matched < need:
                 self.log(f"  {LANGUAGES[lang]['name']} speech check: {matched:.0%} {what} "
                          f"({need:.0%} required). Heard: {heard[:240] or '[no words recognized]'}")
             return matched >= need
         if lang != "ar":
-            return self.is_english(wav_bytes)
+            return self.is_english(wav_bytes, expected)
         tmp = self.job.path("work", "lang_check.wav")
         tmp.write_bytes(wav_bytes)
         try:
@@ -2434,17 +3370,25 @@ class Voicer:
             return True
         return heard[2] >= 0.5 if len(heard) > 2 and heard[2] is not None else heard[0] == "ar"
 
-    def is_english(self, wav_bytes):
+    def is_english(self, wav_bytes, expected=""):
         """False when the take is in Arabic. Asked of the speech engine's small CPU Whisper (/lang), which leaves the
-        GPU recogniser loaded; an older engine without it transcribes the take instead. True if unsure."""
+        GPU recogniser loaded; an older engine without it transcribes the take instead. True if unsure.
+        The language guess goes by the accent: a clone that keeps the sheikh's Arabic accent was called Arabic
+        (Fish, job 20261027-190621: 7 of 9 good English takes rejected, every line voiced 2-3 times). So a take
+        called Arabic is heard again as English and passes when it says ENGLISH_WORDS_MIN of its line: the takes
+        were heard saying 92-100% of their words, the speaker's Arabic itself 0-31%."""
         tmp = self.job.path("work", "lang_check.wav")
         tmp.write_bytes(wav_bytes)
         try:
             heard = self.sw.language(tmp)
             if heard is not None:
                 if len(heard) > 2 and heard[2] is not None:
-                    return heard[2] <= 0.25        # Arabic letters in what was said; names in English letters are fine
-                return not (heard[0] == "ar" and heard[1] >= 0.5)
+                    english = heard[2] <= 0.25     # Arabic letters in what was said; names in English letters are fine
+                else:
+                    english = not (heard[0] == "ar" and heard[1] >= 0.5)
+                if not english and expected:
+                    english = words_said(expected, self.sw.heard_as(tmp, "en"), "en") >= ENGLISH_WORDS_MIN
+                return english
             text = self.sw.transcribe_text(tmp, language=None) or ""
         except Exception as e:  # noqa: BLE001 - a safeguard; never fail the dub over it
             self.log(f"  language check unavailable ({str(e)[:120]})")
@@ -2599,12 +3543,18 @@ def synthesize(job: Job, s: Settings, log=print, on_stage=_noop_stage):
             or (spoken(u["en"]) and re.search(r"[^\W\d_]", re.sub(r"\[S\d+\]", "", u.get("ar") or "")))]
     if not todo:
         raise RuntimeError("Nothing to dub: the transcript has no speech, only music or recitation (♫).")
+    voiced = {id(u) for u in todo}
+    for u in job.units:
+        if id(u) not in voiced and u.get("tts"):
+            # A line whose text was cleared keeps no take from an earlier run: its old English would still be
+            # rendered (job 20261024-102717: Surat al-Asr deleted, its English recitation kept playing).
+            u["tts"] = None
     for k, u in enumerate(todo):
         on_stage("tts", k / max(1, len(todo)))
         if u.get("use_original") or (u.get("keep_original") and s.keep_dhikr):
             # "Play the original here" (set by the reviewer on a line, every language), or dhikr: the speaker's own
             # audio, exactly as it was
-            # (with "Keep dhikr in the speaker's Arabic" off, such a line is voiced in English like any other: its
+            # (with "Recitation in the speaker's own voice" off, such a line is voiced in English like any other: its
             # English is the meaning of the recitation)
             wav = job.path("tts", f"{u['id']:04d}_orig_{u['start']:.2f}_{u['end']:.2f}.wav")
             sf.write(wav, original_slice(job, u["start"], u["end"]), SR)
@@ -2699,11 +3649,53 @@ def _level_line(wav, sr):
     return wav * 10 ** ((LEVEL_DB - np.percentile(db, 70)) / 20)
 
 
-def _levelled(job: Job, u):
+ENHANCER = pathlib.Path(__file__).resolve().parent.parent / "services" / "enhance_voice.py"
+
+
+def _enhanced_path(job: Job, u):
     src = job.dir / u["tts"]["wav"]
-    out = src.with_name(f"{src.stem}_lv{LEVEL_TAG}.wav")
+    return src.with_name(f"{src.stem}_re.wav")
+
+
+def enhance_takes(job: Job, s: Settings, log=print):
+    """"Clean the dubbed voice": every voiced line's take through Resemble Enhance (services/enhance_voice.py), once
+    per take, in one process for the whole video. Higgs copies the room of its sample, so the English carried the
+    original's echo and hiss (job x_com_20261027-153957: sound took as long to fade as in the Arabic, 100-200 ms);
+    the afftdn in LEVEL_FILTER and the pop filter can't take that out. A take that fails keeps its raw sound."""
+    if not s.enhance_voice or not pathlib.Path(s.enhancer_python).exists():
+        return
+    todo = []
+    for u in job.units:
+        t = u.get("tts") or {}
+        if not t.get("wav") or t.get("original"):
+            continue
+        src, dst = job.dir / t["wav"], _enhanced_path(job, u)
+        if src.exists() and (not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime):
+            todo.append([str(src), str(dst)])
+    if not todo:
+        return
+    log(f"Cleaning the dubbed voice (echo, hiss, clicks) on {len(todo)} line(s)…")
+    pairs = job.path("work", "enhance_pairs.json")
+    pairs.write_text(json.dumps(todo), encoding="utf-8")
+    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    p = subprocess.run([s.enhancer_python, str(ENHANCER), str(pairs)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", creationflags=flags)
+    failed = [ln for ln in (p.stdout or "").splitlines() if ln.startswith("fail ")]
+    if p.returncode != 0 or failed:
+        log(f"  {len(failed) or len(todo)} line(s) kept their raw sound: {(failed[:1] or [(p.stderr or '')[-300:]])[0]}")
+
+
+def _levelled(job: Job, u, s: Settings = None):
+    src = job.dir / u["tts"]["wav"]
+    tag = LEVEL_TAG
+    clean = _enhanced_path(job, u)
+    enhanced = (s is not None and s.enhance_voice and not (u.get("tts") or {}).get("original")
+                and clean.exists() and clean.stat().st_mtime >= src.stat().st_mtime)
+    if enhanced:                                  # already free of hiss: only the edge fades, no afftdn
+        src, tag = clean, f"{LEVEL_TAG}re"
+    out = (job.dir / u["tts"]["wav"]).with_name(f"{pathlib.Path(u['tts']['wav']).stem}_lv{tag}.wav")
     if not out.exists() or out.stat().st_mtime < src.stat().st_mtime:
-        af = LEVEL_FILTER
+        af = LEVEL_FILTER.split(",", 1)[1] if enhanced else LEVEL_FILTER
         if not (u.get("tts") or {}).get("original"):
             tones = steady_tones(src.read_bytes())    # a whine a voice engine left under the speech: notched out
             af = ",".join([f"bandreject=f={f}:width_type=h:w=40" for f in tones] + [af])
@@ -2714,8 +3706,8 @@ def _levelled(job: Job, u):
     return out
 
 
-def _read_line_audio(job: Job, u):
-    wav, sr = sf.read(_levelled(job, u), dtype="float32")
+def _read_line_audio(job: Job, u, s: Settings = None):
+    wav, sr = sf.read(_levelled(job, u, s), dtype="float32")
     if wav.ndim > 1:
         wav = wav.mean(axis=1)
     return wav
@@ -2738,12 +3730,71 @@ def _write_track(job: Job, track):
     sf.write(job.path("work", "dub_track.wav"), (track * min(1.0, 1.6 / peak)).astype(np.float32), SR, subtype="FLOAT")
 
 
+def depop(wav, sr, cut_hz=150.0, rumble_hz=70.0, over_db=6.0, max_cut_db=18.0):
+    """Pop filter: tame plosive thumps ("p", "b") without thinning the voice. The line is split at cut_hz (a soft
+    FFT crossover that adds back up exactly) and the low band is turned down only where it bursts more than over_db
+    above its own typical level, up to max_cut_db, with a 15 ms hold and 40 ms release; rumble under rumble_hz goes.
+    Lines are levelled to LEVEL_DB first, so the same numbers fit every video (on 8 Higgs lines, job 215926: thumps
+    2-6 dB lower, typical low end and overall level within 0.2 dB). An ffmpeg adynamicequalizer with its adaptive
+    threshold was tried first: it cut the whole low band by 15 dB on some lines and left others untouched."""
+    n = len(wav)
+    F = np.fft.rfft(wav)
+    f = np.fft.rfftfreq(n, 1 / sr)
+    F[f < rumble_hz] *= np.clip((f[f < rumble_hz] - 40) / (rumble_hz - 40), 0, 1)
+    lo_mask = np.clip((cut_hz * 1.25 - f) / (cut_hz * 0.5), 0, 1)
+    low, high = np.fft.irfft(F * lo_mask, n), np.fft.irfft(F * (1 - lo_mask), n)
+    fr = max(1, int(0.005 * sr))
+    m = n // fr
+    if m < 10:
+        return (low + high).astype(np.float32)
+    db = 20 * np.log10(np.sqrt((low[: m * fr].reshape(m, fr) ** 2).mean(1)) + 1e-9)
+    voiced = db > db.max() - 40
+    base = np.median(db[voiced]) if voiced.any() else db.max()
+    g = np.clip(base + over_db - db, -max_cut_db, 0)
+    g = np.minimum.reduce([np.roll(g, k) for k in range(-3, 4)])        # hold the cut around each burst
+    rel, cur, out = np.exp(-0.005 / 0.04), 0.0, np.empty_like(g)
+    for i, v in enumerate(g):
+        cur = v if v < cur else v + (cur - v) * rel
+        out[i] = cur
+    gain = np.interp(np.arange(n), np.arange(m) * fr + fr / 2, 10 ** (out / 20))
+    return (low * gain + high).astype(np.float32)
+
+
+def _place_clip(job: Job, track, u, wav, place, shift_ok=True, pop=False):
+    """Put one line's fitted take on the track with its timeline edits (trim, volume, mute, delete, move). The take
+    before edits is kept in work/clips/<lang>/ for the Output timeline, and its automatic place in place_raw /
+    dub_end_raw (what the next line is laid out after, and what the gap fill follows). pop: the pop filter (depop)
+    first, so the timeline plays it too."""
+    if pop and not (u.get("tts") or {}).get("original"):     # the speaker's own voice is left as recorded
+        wav = depop(wav, SR)
+    clip = job.path("work", "clips", timeline.lang(job), f"{u['id']}.wav")
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(clip, wav.astype(np.float32), SR, subtype="FLOAT")
+    u["place_raw"], u["dub_end_raw"] = round(place, 3), round(place + len(wav) / SR, 3)
+    e = timeline.clip_edit(u)
+    u.pop("dub_deleted", None)
+    w, moved = timeline.edit_wav(wav, SR, e)
+    if w is None:                                  # muted (subtitle stays) or deleted (subtitle goes too)
+        if e.get("delete"):
+            u["dub_deleted"] = True
+        u["place"], u["dub_end"] = u["place_raw"], u["place_raw"]
+        return track
+    at = max(0.0, place + moved + (float(e.get("shift") or 0) if shift_ok else 0.0))
+    i0 = int(at * SR)
+    if i0 + len(w) > len(track):
+        track = np.concatenate([track, np.zeros(i0 + len(w) - len(track) + SR, dtype=np.float32)])
+    track[i0:i0 + len(w)] += w
+    u["place"], u["dub_end"] = round(at, 3), round(at + len(w) / SR, 3)
+    return track
+
+
 def build_flex_track(job: Job, s: Settings):
     """HeyGen-style timing: the English keeps its natural pace and the VIDEO adapts around it.
 
     The video is cut into one segment per line (from the line's start to the next line's start, plus the lead-in
     before the first line). A segment whose English needs more time plays slower, up to max_video_stretch; one with
-    time to spare plays a little faster, down to 1/max_video_shrink, so long silences close up. Only what still
+    time to spare plays at normal speed, never faster (video_shrink is ignored: it sped 13 of 17 segments of job
+    20261027-152721 up to 1.5x, 5:05 -> 4:29, and the speaker looked rushed). Only what still
     doesn't fit is sped up in the audio (max_speedup), and as a last resort the segment's last frame is held.
     The plan (segment, video factor, hold) is saved in job.data["flex_plan"] for render.render_flex."""
     units = [u for u in job.units if u.get("tts")]
@@ -2756,7 +3807,7 @@ def build_flex_track(job: Job, s: Settings):
         a = u["start"]
         b = units[i + 1]["start"] if i + 1 < len(units) else duration
         seg = max(0.3, b - a)
-        wav = _read_line_audio(job, u)
+        wav = _read_line_audio(job, u, s)
         need = len(wav) / SR + gap
         f, speed, hold = 1.0, 1.0, 0.0
         if (u.get("tts") or {}).get("original"):
@@ -2767,8 +3818,6 @@ def build_flex_track(job: Job, s: Settings):
                 speed = min(s.max_speedup, (len(wav) / SR) / max(0.3, seg * f - gap))
                 wav = _tempo(wav, speed, job)
                 hold = max(0.0, len(wav) / SR + gap - seg * f)
-        elif s.video_shrink and i + 1 < len(units):
-            f = max(need / seg, 1.0 / s.max_video_shrink)
         plan.append({"a": round(a, 3), "b": round(b, 3), "f": round(f, 4), "hold": round(hold, 3)})
         lines.append((u, wav, speed))
     # new timeline: each segment lasts (b - a) * f + hold
@@ -2780,12 +3829,8 @@ def build_flex_track(job: Job, s: Settings):
     track = np.zeros(int((new_duration + 2) * SR), dtype=np.float32)
     offset = 1 if plan and plan[0]["a"] == 0.0 and units and units[0]["start"] > 0.05 else 0
     for k, (u, wav, speed) in enumerate(lines):
-        place = starts[k + offset]
-        i0 = int(place * SR)
-        if i0 + len(wav) > len(track):
-            track = np.concatenate([track, np.zeros(i0 + len(wav) - len(track) + SR, dtype=np.float32)])
-        track[i0:i0 + len(wav)] += wav
-        u["place"], u["dub_end"], u["speedup"] = round(place, 3), round(place + len(wav) / SR, 3), round(speed, 3)
+        track = _place_clip(job, track, u, wav, starts[k + offset], shift_ok=False, pop=s.pop_filter)   # the video follows each line
+        u["speedup"] = round(speed, 3)
     _write_track(job, track[: int(new_duration * SR)])
     job.data["flex_plan"] = plan
     job.save()
@@ -2800,6 +3845,7 @@ def build_flex_track(job: Job, s: Settings):
 def build_track(job: Job, s: Settings):
     """Place each line on the timeline without overlaps; speed up long lines up to max_speedup.
     With video_flex on, the video adapts to the English instead (build_flex_track)."""
+    enhance_takes(job, s)
     if s.video_flex:
         return build_flex_track(job, s)
     job.data.pop("flex_plan", None)
@@ -2808,23 +3854,22 @@ def build_track(job: Job, s: Settings):
     track = np.zeros(int((duration + 30) * SR), dtype=np.float32)
     prev_end = 0.0
     for i, u in enumerate(units):
-        wav = _read_line_audio(job, u)
+        wav = _read_line_audio(job, u, s)
         place = max(u["start"], prev_end + 0.12)
         slot_end = units[i + 1]["start"] if i + 1 < len(units) else duration
         slot = max(0.5, slot_end - place - 0.12)
+        if s.follow_pauses and not (u.get("tts") or {}).get("original"):
+            wav = follow_pauses(job, u, wav, slot, place - u["start"])
         speed = 1.0
         if len(wav) / SR > slot:
             speed = min(s.max_speedup, (len(wav) / SR) / slot)
             fitted = job.path("work", "fit.wav")
-            ffmpeg("-i", _levelled(job, u), "-filter:a", f"atempo={speed:.4f}", "-ar", SR, fitted)
+            ffmpeg("-i", _levelled(job, u, s), "-filter:a", f"atempo={speed:.4f}", "-ar", SR, fitted)
             wav, _ = sf.read(fitted, dtype="float32")
-        a = int(place * SR)
-        if a + len(wav) > len(track):            # a long, late-running dub: grow the track instead of failing
-            track = np.concatenate([track, np.zeros(a + len(wav) - len(track) + SR, dtype=np.float32)])
-        track[a:a + len(wav)] += wav
-        u["place"], u["dub_end"], u["speedup"] = round(place, 3), round(place + len(wav) / SR, 3), round(speed, 3)
-        prev_end = u["dub_end"]
-    tail = max(0.0, prev_end + 0.4 - duration)
+        track = _place_clip(job, track, u, wav, place, pop=s.pop_filter)     # grows the track for a long, late-running dub
+        u["speedup"] = round(speed, 3)
+        prev_end = u["dub_end_raw"]               # timeline edits never push the next line
+    tail = max(0.0, max([prev_end] + [u["dub_end"] for u in units]) + 0.4 - duration)
     _write_track(job, track[: int((duration + tail) * SR)])
     job.save()
     return units, duration, tail
@@ -2846,11 +3891,227 @@ def overflowing(job: Job, s: Settings):
     return out
 
 
+FIT_SHORT = 0.88      # English under this share of the speaker's time leaves him talking in silence: written fuller
+FIT_SHORT_S = 1.0     # ... when that silence is at least this long
+FIT_LONG_S = 0.5      # a line this little over its time is left to the placement's speed-up, not rewritten (job
+                      # 20261031-160553: 3 more rounds, ~2 min, swinging one line between 19 and 20 words for 0.3 s)
+FIT_ROUNDS = 4        # at most this many rewrite + re-voice rounds (fewer once every line fits); what still misses
+                      # after them keeps its best version
+# Job x_com_20261027-153957 (19 lines), 2 rounds at 0.8: every line complete at 1x, the video its own length, but 12 s
+# of the speaker talking over silence, mostly in lines left at 0.67-0.81 of his time.
+
+
+def _fit_budget(seen, want):
+    """Words for the next version of a line, from its versions so far [(words, seconds)]: between the longest that
+    came out too short and the shortest that came out too long once there are both (the model over-corrects: job
+    x_com_20261027-153957 line 13 swung 9 s -> 14-18 s -> 9 s against 13 s), else at the line's own speaking rate.
+    None when the two are a word apart and nothing in between can be asked for."""
+    under = [n for n, t in seen if t < want]
+    over = [n for n, t in seen if t > want]
+    if under and over:
+        lo, hi = max(under), min(over)
+        return (lo + hi) // 2 if hi - lo >= 2 else None
+    n, t = seen[-1]
+    return int(round(n * want / max(t, 0.1)))
+
+
+def fit_lengths(job: Job, s: Settings, log=print, on_stage=_noop_stage):
+    """Keep the video and the voice at 1x and fit the WORDS instead: a line too long for its time before the next
+    line is shortened, one that ends while the speaker is still talking is written fuller, and both are voiced
+    again. Lengths are of the takes as placed (levelled, long pauses capped)."""
+    tried = {}            # line id -> [(miss, en, say, say_for, tts)]: every version voiced, the best one is kept
+    seen = {}             # line id -> [(words, seconds)] of each version, for the next word budget
+    for rnd in range(FIT_ROUNDS + 1):
+        long_, short_ = {}, {}
+        for u in job.units:
+            if not u.get("tts") or u["tts"].get("original") or not u["en"].strip():
+                continue
+            secs = len(_read_line_audio(job, u, s)) / SR
+            room, spoken_s, n = slot_of(job, u), u["end"] - u["start"], max(1, len(words(u["en"])))
+            target = min(spoken_s, room)
+            miss = (secs - room) * 10 + 100 if secs > room * 1.02 else max(0.0, target * FIT_SHORT - secs)
+            tried.setdefault(u["id"], []).append((miss, u["en"], u.get("say"), u.get("say_for"), copy.deepcopy(u["tts"])))
+            seen.setdefault(u["id"], []).append((n, secs))
+            if secs > room * 1.02 and secs - room > FIT_LONG_S:
+                budget = _fit_budget(seen[u["id"]], room * 0.95)
+                if budget and budget < n:
+                    long_[u["id"]] = max(3, budget)
+            elif secs < FIT_SHORT * spoken_s and spoken_s - secs >= FIT_SHORT_S:
+                budget = _fit_budget(seen[u["id"]], target * 0.97)
+                if budget and budget > n:
+                    short_[u["id"]] = budget
+        if rnd == FIT_ROUNDS or not long_ and not short_:
+            break
+        log(f"  round {rnd + 1}: " + ", ".join(f"line {i} -> {b} words" for i, b in sorted({**long_, **short_}.items())))
+        log(f"Fitting the words to the speaker's time: {len(long_)} line(s) too long, {len(short_)} too short…")
+        glossary = checks.load_glossary()
+        if long_:
+            shorten(job, s, set(long_), log, glossary=glossary, budgets=long_)
+        if short_:
+            lengthen(job, s, short_, log, glossary=glossary)
+        synthesize(job, s, log, on_stage)
+    for u in job.units:          # a later round can overshoot: each line ends on the version that fit best
+        versions = tried.get(u["id"])
+        if versions and len(versions) > 1:
+            best = min(versions, key=lambda x: x[0])
+            if best[1] != u["en"]:
+                u["en"], u["tts"] = best[1], best[4]
+                for k, val in (("say", best[2]), ("say_for", best[3])):
+                    if val is None:
+                        u.pop(k, None)
+                    else:
+                        u[k] = val
+                log(f"  line {u['id']}: kept an earlier wording that fits its time better")
+    job.save()
+    _closer_takes(job, s, log)
+
+
+FIT_SEEDS = (23, 37, 51)   # extra takes for a line still off its time: Higgs's length for the same words varies a lot
+                           # (line 13 of job x_com_20261027-153957: ~40 words came out anywhere from 10 s to 14 s)
+
+
+def _closer_takes(job: Job, s: Settings, log=print):
+    """For lines still outside their time after the rewrites, voice the kept wording again with other seeds and use
+    the take whose length is closest (named like a Re-voice take, so later runs keep it)."""
+    def miss(u):
+        secs = len(_read_line_audio(job, u, s)) / SR
+        room, target = slot_of(job, u), min(u["end"] - u["start"], slot_of(job, u))
+        if secs > room * 1.02:
+            return secs - room * 1.02 if secs - room > FIT_LONG_S else 0.0
+        return max(0.0, target * FIT_SHORT - secs) if target - secs >= FIT_SHORT_S else 0.0
+
+    todo = [u for u in job.units if u.get("tts") and not u["tts"].get("original") and u["en"].strip() and miss(u) > 0]
+    if not todo:
+        return
+    vo = Voicer(job, s, log)
+    try:
+        for u in todo:
+            v = vo.voice_of(u)
+            best = (miss(u), u["tts"])
+            for seed in FIT_SEEDS:
+                wav = job.path("tts", f"{u['id']:04d}_{vo.key(u, v)}_r{seed}.wav")
+                sim = None
+                if not wav.exists():
+                    wav.write_bytes(vo.line(u, seed=seed, v=v))
+                    sim = vo.last_sim
+                u["tts"] = {"id": u["id"], "wav": wav.relative_to(job.dir).as_posix(), "sim": sim}
+                m = miss(u)
+                if m < best[0]:
+                    best = (m, u["tts"])
+                if m == 0:
+                    break
+            u["tts"] = best[1]
+            log(f"  line {u['id']}: " + ("a take that fits its time" if best[0] == 0 else
+                                        f"closest take, still {best[0]:.1f}s off its time"))
+    finally:
+        vo.close()
+    job.save()
+
+
+FOLLOW_PAUSE_S = 0.35     # a pause of the speaker's at least this long is one the English pauses at too
+EN_PAUSE_S = 0.12         # a quiet stretch in the English take at least this long is a place it can pause
+FOLLOW_PAUSE_PAD_S = 0.6  # an English pause matched to one of the speaker's grows to at most his pause + this
+FOLLOW_BREATH_S = 0.3     # ... the rest of the wait goes to the English pauses before it, at most this much each
+
+
+def _pauses(db, quiet, min_frames, step=0.02):
+    """[(start, end)] seconds of quiet runs at least min_frames long, not touching either edge."""
+    out, k, n = [], 0, len(db)
+    while k < n:
+        if db[k] < quiet:
+            j = k
+            while j < n and db[j] < quiet:
+                j += 1
+            if k > 0 and j < n and j - k >= min_frames:
+                out.append((k * step, j * step))
+            k = j
+        else:
+            k += 1
+    return out
+
+
+def follow_pauses(job: Job, u, wav, room, late=0.0):
+    """Make the English pause where the speaker pauses: for each pause in the original line, the English pause
+    nearest to the same point of the line (by share of speech before it) is lengthened so the English starts again
+    when the speaker does. Only silence is added, never speech sped up, and never past `room` seconds.
+    late: how far after the line's start the take is placed."""
+    try:
+        db, quiet = _frame_db_of(job)
+    except (OSError, RuntimeError):
+        return wav
+    a0, a1 = int(u["start"] / 0.02), int(u["end"] / 0.02)
+    ar = _pauses(db[a0:a1], quiet, int(FOLLOW_PAUSE_S / 0.02))
+    if not ar:
+        return wav
+    fr = int(SR * 0.02)
+    edb = _frame_db(wav, fr)
+    if len(edb) < 10:
+        return wav
+    en = _pauses(edb, max(np.percentile(edb, 70) - 25, -60), int(EN_PAUSE_S / 0.02))
+    if not en:
+        return wav
+    ar_speech = (u["end"] - u["start"]) - sum(b - a for a, b in ar)
+    en_speech = len(wav) / SR - sum(b - a for a, b in en)
+    if ar_speech <= 0 or en_speech <= 0:
+        return wav
+
+    def shares(ps, total):
+        out, quiet_before = [], 0.0
+        for a, b in ps:
+            out.append((a - quiet_before) / total)
+            quiet_before += b - a
+        return out
+
+    ar_at, en_at = shares(ar, ar_speech), shares(en, en_speech)
+    slack = room - len(wav) / SR
+    add = [0.0] * len(en)          # silence added at each English pause
+    used = -1
+    for (pa, pb), at in zip(ar, ar_at):
+        cands = [i for i in range(used + 1, len(en)) if abs(en_at[i] - at) <= 0.15]
+        if not cands:
+            continue
+        i = min(cands, key=lambda i: abs(en_at[i] - at))
+        need = min(pb - late - (en[i][1] + sum(add)), slack - sum(add))
+        # the matched pause grows to about the speaker's own pause; what is still missing is spread as short breaths
+        # over the English pauses since the last match, so the English never stops for long while he is still
+        # talking (job x_com_20261027-153957 line 13: one 2.7 s gap where the English had finished a phrase early)
+        here = min(need, max(0.0, (pb - pa) + FOLLOW_PAUSE_PAD_S - (en[i][1] - en[i][0])))
+        if here >= 0.05:
+            add[i] += here
+            need -= here
+        for k in range(i - 1, used, -1):
+            if need < 0.05:
+                break
+            step = min(need, FOLLOW_BREATH_S)
+            add[k] += step
+            need -= step
+        used = i
+    inserts = [(int((a + b) / 2 * SR), int(x * SR)) for (a, b), x in zip(en, add) if x >= 0.05]
+    if not inserts:
+        return wav
+    parts, k = [], 0
+    for at, n in inserts:
+        parts += [wav[k:at], np.zeros(n, dtype=wav.dtype)]
+        k = at
+    parts.append(wav[k:])
+    return np.concatenate(parts)
+
+
+def free_local_llm(s: Settings):
+    """A local proofread / translation model a step left loaded (proofread keeps it for the same translator) gives
+    its VRAM back before the voices load."""
+    if is_local(s.llm_model) or is_local(proof_model(s)):
+        ChatLLM.for_settings(s).unload()
+
+
 def dub(job: Job, s: Settings, log=print, on_stage=_noop_stage):
+    free_local_llm(s)
     if any(v.get("engine") == "breeze" for v in s.voices.values()):
         hear_tone(job, s, log)          # lines split, merged or retimed since translation
     log("Synthesizing voices…")
     synthesize(job, s, log, on_stage)
+    if s.fit_lengths and not s.video_flex:
+        fit_lengths(job, s, log, on_stage)
     on_stage("mix")
     ensure_background(job, s, log)
     log(f"Building the {LANGUAGES[target_language(direction(job))]['name']} track…")

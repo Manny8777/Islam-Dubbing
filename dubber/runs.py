@@ -13,10 +13,10 @@ from .config import Settings, normalize_voices
 from .languages import DIRECTIONS, validate_shared_voices
 
 # Settings a run can override (shown in the run panel).
-RUN_FIELDS = ["clean_audio", "clean_background_db", "whisper_model", "beam_size", "vad_filter", "asr_second_pass", "guess_speakers", "stop_at", "pause_ms", "smart_blocks", "tone_from_audio",
+RUN_FIELDS = ["clean_audio", "clean_background_db", "whisper_model", "beam_size", "vad_filter", "asr_second_pass", "guess_speakers", "speaker_detector","stop_at", "pause_ms", "smart_blocks", "tone_from_audio",
               "proof_model", "tashkeel", "proofread_arabic",
-              "llm_model", "temperature", "keep_dhikr", "ar_voice_engine", "fr_voice_engine", "es_voice_engine", "ur_voice_engine", "pt_voice_engine", "voices", "clean_reference", "max_speedup", "max_natural_speed", "squeeze_pauses", "fast_retake", "video_flex", "max_video_stretch", "video_shrink", "max_video_shrink", "burn_subtitles",
-              "subtitle_languages", "subtitle_style", "deendub_logo", "caption_scale", "original_audio_db", "keep_background", "background_db", "fill_gaps"]
+              "llm_model", "temperature", "keep_dhikr", "ar_voice_engine", "fr_voice_engine", "es_voice_engine", "ur_voice_engine", "pt_voice_engine", "voices", "clean_reference", "max_speedup", "max_natural_speed", "squeeze_pauses", "fast_retake", "video_flex", "fit_lengths", "check_takes", "follow_pauses", "max_video_stretch", "video_shrink", "max_video_shrink", "burn_subtitles",
+              "subtitle_languages", "subtitle_style", "deendub_logo", "caption_scale", "original_audio_db", "keep_background", "background_db", "fill_gaps", "bed_nasheed", "bed_db", "end_card", "pop_filter", "enhance_voice"]
 KINDS = {
     "transcribe": "Transcribe",
     "proofread": "Proofread",

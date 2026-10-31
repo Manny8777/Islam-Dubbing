@@ -36,6 +36,14 @@ class SpeechWorker:
         r.raise_for_status()
         return r.json()["regions"]
 
+    def diarize(self, audio_path):
+        """Who speaks when (Nemotron 3 Diarization): {"hop", "voices", "probs" [[activity per voice] per frame],
+        "segments" [[start, end, voice]]}."""
+        with open(audio_path, "rb") as f:
+            r = requests.post(f"{self.url}/diarize", files={"file": f}, timeout=3600)
+        r.raise_for_status()
+        return r.json()
+
     def language(self, audio_path):
         """(language code, probability, share of Arabic letters heard) from the engine's small CPU Whisper (/lang),
         or None on an older engine."""

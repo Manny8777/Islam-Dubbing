@@ -5,6 +5,7 @@ The web API only receives a deliberately small, credential-free status object.
 """
 import copy
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -36,17 +37,28 @@ class UnsupportedVideo(PublishError):
     """Valid media that needs a portable MP4 encode before browser playback."""
 
 
+TAILNET = ipaddress.ip_network("100.64.0.0/10")     # Tailscale: only the owner's own devices get these addresses
+
+
+def _tailnet(addr):
+    try:
+        return ipaddress.ip_address(addr) in TAILNET
+    except (ValueError, TypeError):
+        return False
+
+
 def require_local_request(host, origin, client_host):
-    """Only the local studio itself may invoke the credentialed publishing API."""
+    """Only the studio itself may invoke the credentialed publishing API: opened on this computer, or from one of the
+    owner's own devices over Tailscale (the studio at its 100.x address, asked by a 100.x device)."""
     try:
         host_url = urlsplit("http://" + (host or ""))
-        if (host_url.hostname not in {"localhost", "127.0.0.1", "::1"}
+        local = host_url.hostname in {"localhost", "127.0.0.1", "::1"} and client_host in {"127.0.0.1", "::1"}
+        tailnet = _tailnet(host_url.hostname) and _tailnet(client_host)
+        if (not (local or tailnet)
                 or host_url.username or host_url.password or host_url.path
                 or host_url.query or host_url.fragment):
             raise ValueError()
         host_port = host_url.port or 80
-        if client_host not in {"127.0.0.1", "::1"}:
-            raise ValueError()
         if origin is not None:
             origin_url = urlsplit(origin)
             if (origin_url.scheme != "http" or origin_url.netloc != host_url.netloc
@@ -54,7 +66,7 @@ def require_local_request(host, origin, client_host):
                     or (origin_url.port or 80) != host_port):
                 raise ValueError()
     except (ValueError, TypeError):
-        raise PublishError("Open the studio on this computer to publish to DeenDub.", 403)
+        raise PublishError("Open the studio on this computer (or over Tailscale) to publish to DeenDub.", 403)
 
 
 def checked_output(job_dir, outputs, selected, workspace):
@@ -524,9 +536,10 @@ class Publisher:
             if not snapshot.is_file():
                 staging = snapshot.with_name(snapshot.stem + "-encoding.mp4")
                 try:
+                    from .render import video_codec
                     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(raw_snapshot),
-                                    "-map", "0:v:0", "-map", "0:a:0", "-c:v", "libx264", "-preset", "fast",
-                                    "-crf", "18", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                                    "-map", "0:v:0", "-map", "0:a:0", *video_codec(18, "fast"),
+                                    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                                     "-c:a", "aac", "-b:a", "192k", "-threads", "2", "-movflags", "+faststart",
                                     str(staging)], check=True, capture_output=True, timeout=1800)
                     os.replace(staging, snapshot)

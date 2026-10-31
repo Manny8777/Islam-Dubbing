@@ -47,13 +47,31 @@ def spoken(en):
     return re.sub(r"\s{2,}", " ", TAG_RE.sub("", en)).strip()
 
 
+# Narration the translator sometimes puts inside the braces with the formula ("من قال في يوم مائة مرة: لا إله إلا
+# الله…"): a short lead-in ending in a colon, with a saying verb or a count in it. Job tiktok_com_20261029-232347.
+NARRATION_RE = re.compile(r"(?:^|\s)[وف]?(?:قال|قالت|قالوا|يقول|تقول|يقولون|نقول|مرة|مرات|مئة|مائة)(?=\s|$|[:،,])")
+
+
+def split_lead_in(ar, meaning):
+    """(lead_ar, lead_en, ar, meaning): narration before a colon taken out of a dhikr mark, when both the Arabic and
+    its meaning have the colon; otherwise lead_* are empty and the mark is as it was."""
+    a, m = re.split(r"[:：]", ar, 1), re.split(r":", meaning, 1)
+    if len(a) == 2 and len(m) == 2 and a[1].strip() and m[1].strip() and len(a[0].split()) <= 10 \
+            and NARRATION_RE.search(re.sub(r"[ً-ْٰـ]", "", a[0])):
+        return a[0].strip(), m[0].strip() + ": ", a[1].strip(), m[1].strip()
+    return "", "", ar, meaning
+
+
 def dhikr_parts(en):
     """[(kind, text, meaning)]: kind "en" for English to voice, "ar" for Arabic dhikr to play from the original."""
     parts, pos = [], 0
     for m in DHIKR_RE.finditer(en or ""):
         if m.start() > pos:
             parts.append(("en", en[pos:m.start()], ""))
-        parts.append(("ar", m.group(1).strip(), m.group(2).strip()))
+        _, lead_en, ar, meaning = split_lead_in(m.group(1).strip(), m.group(2).strip())
+        if lead_en:                                     # "Whoever says one hundred times in a day: " is voiced
+            parts.append(("en", " " + lead_en, ""))
+        parts.append(("ar", ar, meaning))
         pos = m.end()
     if pos < len(en or ""):
         parts.append(("en", en[pos:], ""))

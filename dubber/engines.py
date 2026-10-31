@@ -64,21 +64,49 @@ def stop_speech():
 
 
 # Expressive voice engines: each in its own Python environment, started on first use (services/tts_sidecar.py).
-SIDECARS = {"chatterbox": 49172, "indextts": 49173, "breeze": 49174}
+SIDECARS = {"chatterbox": 49172, "indextts": 49173, "breeze": 49174, "omnivoice": 49176}
 _sidecars = {}
 
 
 def sidecar_python(engine, s: Settings):
     if engine == "chatterbox":
         return pathlib.Path(s.chatterbox_python) if s.chatterbox_python else None
+    if engine == "omnivoice":
+        return pathlib.Path(s.omnivoice_python) if s.omnivoice_python else None
     if engine == "breeze":
         return pathlib.Path(s.breeze_dir) / ".venv" / "Scripts" / "python.exe" if s.breeze_dir else None
     return pathlib.Path(s.indextts_dir) / ".venv" / "Scripts" / "python.exe" if s.indextts_dir else None
 
 
+FISH_URL = "https://api.fish.audio"
+_fish = {}                                       # the key and model of the last Settings that asked for Fish
+
+
+def fish_key(s: Settings):
+    """Fish Audio's API key: Settings, else FISH_API_KEY, else fish_audio= in the project's .env."""
+    if s.fish_api_key:
+        return s.fish_api_key.strip()
+    if os.environ.get("FISH_API_KEY"):
+        return os.environ["FISH_API_KEY"].strip()
+    env = ROOT / ".env"
+    if env.exists():
+        for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
+            k, _, v = line.partition("=")
+            if k.strip().lower() in ("fish_audio", "fish_api_key") and v.strip():
+                return v.strip().strip("\"'")
+    return ""
+
+
+def fish_config():
+    """(key, model) for the Fish requests of the current dub (set by ensure_sidecar)."""
+    return _fish.get("key", ""), _fish.get("model") or "drama-3"
+
+
 def sidecar_installed(engine, s: Settings):
     if engine == "higgs":
         return higgs_installed(s)
+    if engine == "fish":
+        return bool(fish_key(s))
     py = sidecar_python(engine, s)
     if not (py and py.exists()):
         return False
@@ -86,6 +114,8 @@ def sidecar_installed(engine, s: Settings):
         return (pathlib.Path(s.indextts_dir) / "checkpoints" / "config.yaml").exists()
     if engine == "breeze":
         return (pathlib.Path(s.breeze_dir) / "breeze-tts-2" / "config.json").exists()
+    if engine == "omnivoice":
+        return (pathlib.Path(s.omnivoice_model) / "config.json").exists()
     return True
 
 
@@ -94,6 +124,8 @@ HIGGS_PORT = 49175
 
 def running(engine):
     """Whether the engine's server is already up (no start needed)."""
+    if engine == "fish":
+        return True                              # a web API: nothing to start
     port = HIGGS_PORT if engine == "higgs" else SIDECARS.get(engine)
     return bool(port) and _alive(f"http://127.0.0.1:{port}")
 _higgs = None
@@ -154,6 +186,12 @@ def _ensure_sidecar(engine, s: Settings, wait=180):
     """Start the engine's server if it isn't answering; returns its URL."""
     if engine == "higgs":
         return ensure_higgs(s)
+    if engine == "fish":
+        key = fish_key(s)
+        if not key:
+            raise RuntimeError("Fish Audio needs an API key (Settings → Services).")
+        _fish.update(key=key, model=s.fish_model or "drama-3")
+        return FISH_URL
     url = f"http://127.0.0.1:{SIDECARS[engine]}"
     if _alive(url):
         return url
@@ -164,7 +202,8 @@ def _ensure_sidecar(engine, s: Settings, wait=180):
         logs = ROOT / "workspace" / "_logs"
         logs.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, ENGINE=engine, PORT=str(SIDECARS[engine]), PYTHONIOENCODING="utf-8",
-                   INDEXTTS_DIR=s.indextts_dir or "", BREEZE_DIR=s.breeze_dir or "")
+                   INDEXTTS_DIR=s.indextts_dir or "", BREEZE_DIR=s.breeze_dir or "",
+                   OMNIVOICE_MODEL=s.omnivoice_model or "")
         if s.speech_cache:
             env["HF_HOME"] = os.path.join(s.speech_cache, "hf")
         cwd = s.indextts_dir if engine == "indextts" else str(ROOT / "services")
@@ -187,7 +226,10 @@ def _ensure_sidecar(engine, s: Settings, wait=180):
 def make_room_for(engine, speech_url=None):
     """Before a dub's voice engine starts: unload every OTHER voice engine from the GPU, and the recogniser unless the
     engine is Higgs. Keeping models loaded between videos is only safe one voice engine at a time: Higgs left in
-    VRAM plus IndexTTS overflowed the 16 GB card into system RAM and ran ~100x slower (job 20261020-175627)."""
+    VRAM plus IndexTTS overflowed the 16 GB card into system RAM and ran ~100x slower (job 20261020-175627).
+    Fish Audio runs on Fish's servers: nothing is unloaded for it."""
+    if engine == "fish":
+        return
     for other, port in SIDECARS.items():
         if other != engine:
             try:          # the Chatterbox process stays up for the CPU voice check; only its GPU models go

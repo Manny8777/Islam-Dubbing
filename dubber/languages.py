@@ -6,24 +6,24 @@ theoretical capabilities. Higgs TTS 3 supports Urdu; Chatterbox does not.
 
 LANGUAGES = {
     "ar": {"name": "Arabic", "native_name": "العربية", "rtl": True, "iso3": "ara", "locale": "ar",
-           "voice_engines": ["higgs", "chatterbox"], "default_engine": "chatterbox"},
+           "voice_engines": ["higgs", "chatterbox", "omnivoice"], "default_engine": "chatterbox"},
     "en": {"name": "English", "native_name": "English", "rtl": False, "iso3": "eng", "locale": "en",
-           "voice_engines": ["higgs", "indextts", "chatterbox", "breeze"], "default_engine": "higgs"},
+           "voice_engines": ["higgs", "indextts", "chatterbox", "breeze", "omnivoice", "fish"], "default_engine": "higgs"},
     "fr": {"name": "French", "native_name": "Français", "rtl": False, "iso3": "fra", "locale": "fr",
-           "voice_engines": ["higgs", "chatterbox"], "default_engine": "higgs"},
+           "voice_engines": ["higgs", "chatterbox", "omnivoice"], "default_engine": "higgs"},
     "es": {"name": "Spanish", "native_name": "Español", "rtl": False, "iso3": "spa", "locale": "es",
-           "voice_engines": ["higgs", "chatterbox"], "default_engine": "higgs"},
+           "voice_engines": ["higgs", "chatterbox", "omnivoice"], "default_engine": "higgs"},
     "ur": {"name": "Urdu", "native_name": "اردو", "rtl": True, "iso3": "urd", "locale": "ur",
-           "voice_engines": ["higgs"], "default_engine": "higgs"},
+           "voice_engines": ["higgs", "omnivoice"], "default_engine": "higgs"},
     "pt": {"name": "Portuguese", "native_name": "Português", "rtl": False, "iso3": "por", "locale": "pt-BR",
-           "voice_engines": ["higgs", "chatterbox"], "default_engine": "higgs"},
+           "voice_engines": ["higgs", "chatterbox", "omnivoice"], "default_engine": "higgs"},
     "de": {"name": "German", "native_name": "Deutsch", "rtl": False, "iso3": "deu", "locale": "de",
-           "voice_engines": ["higgs", "chatterbox"], "default_engine": "higgs"},
+           "voice_engines": ["higgs", "chatterbox", "omnivoice"], "default_engine": "higgs"},
     "zh": {"name": "Chinese", "native_name": "中文", "rtl": False, "iso3": "zho", "locale": "zh-CN",
-           "voice_engines": ["higgs", "chatterbox"], "default_engine": "higgs"},
+           "voice_engines": ["higgs", "chatterbox", "omnivoice"], "default_engine": "higgs"},
     # Chatterbox Multilingual has no Bosnian
     "bs": {"name": "Bosnian", "native_name": "Bosanski", "rtl": False, "iso3": "bos", "locale": "bs",
-           "voice_engines": ["higgs"], "default_engine": "higgs"},
+           "voice_engines": ["higgs", "omnivoice"], "default_engine": "higgs"},
 }
 
 DIRECTIONS = {f"ar-{code}": ("Arabic", LANGUAGES[code]["name"]) for code in ("en", "fr", "es", "ur", "pt", "de", "zh", "bs")}

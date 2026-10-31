@@ -607,6 +607,8 @@ class SecurityTests(unittest.TestCase):
         for host in ["127.0.0.1:7860", "localhost:7860", "[::1]:7860"]:
             deendub.require_local_request(host, "http://" + host, "127.0.0.1")
             deendub.require_local_request(host, None, "127.0.0.1")
+        # The owner's own devices over Tailscale
+        deendub.require_local_request("100.85.236.29:7860", "http://100.85.236.29:7860", "100.101.2.3")
         for host, origin, client in [
             ("attacker.example:7860", "http://attacker.example:7860", "127.0.0.1"),
             ("127.0.0.1:7860", "https://attacker.example", "127.0.0.1"),
@@ -614,6 +616,10 @@ class SecurityTests(unittest.TestCase):
             ("127.0.0.1:7860", "http://127.0.0.1:9999", "127.0.0.1"),
             ("127.0.0.1:7860", None, "192.168.1.100"),
             ("localhost:7860@evil.example", None, "127.0.0.1"),
+            ("100.85.236.29:7860", None, "192.168.1.100"),
+            ("192.168.1.10:7860", None, "100.101.2.3"),
+            ("127.0.0.1:7860", None, "100.101.2.3"),
+            ("100.85.236.29:7860", "http://attacker.example", "100.101.2.3"),
         ]:
             with self.assertRaises(deendub.PublishError):
                 deendub.require_local_request(host, origin, client)

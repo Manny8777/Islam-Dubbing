@@ -1,0 +1,1051 @@
+{
+  "version": 1,
+  "historyId": "acfc8bca-fa5c-417a-ad25-d750f7e0397b",
+  "currentRevision": "4c14685b-0ed2-48e6-b259-6e17477adbd1",
+  "pendingChanges": false,
+  "files": {
+    "AGENTS.md": {
+      "hash": "1b36171117cb7c18f4100a0db6a3782ff2e096115995733200445cc2e80a4060",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\1b\\1b36171117cb7c18f4100a0db6a3782ff2e096115995733200445cc2e80a4060"
+    },
+    "CLAUDE.md": {
+      "hash": "1b36171117cb7c18f4100a0db6a3782ff2e096115995733200445cc2e80a4060",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\1b\\1b36171117cb7c18f4100a0db6a3782ff2e096115995733200445cc2e80a4060"
+    },
+    "assets/mark.png": {
+      "hash": "80c57b79878d0d698b6ab92324fdb43cfc8c852d75aebb739d5f1ed48fe45e7c",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\80\\80c57b79878d0d698b6ab92324fdb43cfc8c852d75aebb739d5f1ed48fe45e7c"
+    },
+    "assets/wordmark.png": {
+      "hash": "f46ba556f236e0b226a534b6fc57559d6b223225eebd7699a0ef0a0d3ac6d7c8",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\f4\\f46ba556f236e0b226a534b6fc57559d6b223225eebd7699a0ef0a0d3ac6d7c8"
+    },
+    "compositions/card.html": {
+      "hash": "8d5db12144a2da9e46e8c15aed9b35337654ef484e4e442ee2ac91afb3801fc2",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\8d\\8d5db12144a2da9e46e8c15aed9b35337654ef484e4e442ee2ac91afb3801fc2"
+    },
+    "hyperframes.json": {
+      "hash": "53dbce1e19aa713cbb12ee0bc4d206143b45ab15e6ffbfcaa8f69572d4d24d50",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\53\\53dbce1e19aa713cbb12ee0bc4d206143b45ab15e6ffbfcaa8f69572d4d24d50"
+    },
+    "index.html": {
+      "hash": "fbeb034af286a25df9fd06b760cd749e7a9a1743910c86f6ef1599a0f870c548",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\fb\\fbeb034af286a25df9fd06b760cd749e7a9a1743910c86f6ef1599a0f870c548"
+    },
+    "meta.json": {
+      "hash": "83f6978cdfb18480919f4093b5b0e14f31180a102f6b40517ec5c6876d87832f",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\83\\83f6978cdfb18480919f4093b5b0e14f31180a102f6b40517ec5c6876d87832f"
+    },
+    "package.json": {
+      "hash": "34c0623baf96100b51f0bcafca28ab98f8dbbeb7fb5412264d2d091830988e50",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\34\\34c0623baf96100b51f0bcafca28ab98f8dbbeb7fb5412264d2d091830988e50"
+    },
+    "assets/fonts/majallab.ttf": {
+      "hash": "8fca2918fb86953dfdd76a2c3b4a80f2372f6a6be60de23d104e64e5fd410393",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\8f\\8fca2918fb86953dfdd76a2c3b4a80f2372f6a6be60de23d104e64e5fd410393"
+    },
+    "assets/fonts/MehrNastaliq.ttf": {
+      "hash": "de19f9b66ec0c27d4f54672f0881602a7854c478e156ccb346a642141304287b",
+      "content": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\de\\de19f9b66ec0c27d4f54672f0881602a7854c478e156ccb346a642141304287b"
+    }
+  },
+  "revisions": {
+    "04eb5705-ca59-4e05-a7ae-b20df44a8233": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1792805759891,
+      "endedAt": 1792805760122,
+      "files": {
+        "compositions/card.html": {
+          "before": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\20\\2071025ced5706e1c731f443b915dd26dfba9549ac05eba4317fa61f970d0a64",
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\b6\\b6565f10818ba1c86c0cdda266cd34b2ca995b282b45e4a09279ec5fb00757e5"
+        },
+        "index.html": {
+          "before": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\d6\\d66dd60f435623a7a64fd553ad6cd329899b259896373a4d7a87f76e387a929c",
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\d8\\d8e182000a1e0411eafd03bc97623f8d5fbd408bf42564ba235a76880842fd61"
+        }
+      }
+    },
+    "7642c352-35ac-4a0c-abc5-86c17cddebc0": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1792805876717,
+      "endedAt": 1792805876745,
+      "files": {
+        "assets/fonts/majallab.ttf": {
+          "before": null,
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\8f\\8fca2918fb86953dfdd76a2c3b4a80f2372f6a6be60de23d104e64e5fd410393"
+        },
+        "assets/fonts/MehrNastaliq.ttf": {
+          "before": null,
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\de\\de19f9b66ec0c27d4f54672f0881602a7854c478e156ccb346a642141304287b"
+        },
+        "compositions/card.html": {
+          "before": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\b6\\b6565f10818ba1c86c0cdda266cd34b2ca995b282b45e4a09279ec5fb00757e5",
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\d0\\d06fce0241f7beeddac287c25a609e577d56119580bbe2a38f04cca4ab1a21bc"
+        },
+        "index.html": {
+          "before": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\d8\\d8e182000a1e0411eafd03bc97623f8d5fbd408bf42564ba235a76880842fd61",
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\c3\\c3976db7efb697aba38a20c742293376c6458b9274db2539b16a193c40e8ec2e"
+        }
+      }
+    },
+    "e58037a9-f9be-414d-876a-277e8c4870d9": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1792805915313,
+      "endedAt": 1792805915317,
+      "files": {
+        "compositions/card.html": {
+          "before": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\d0\\d06fce0241f7beeddac287c25a609e577d56119580bbe2a38f04cca4ab1a21bc",
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\38\\381cc4243aa7a90820fcc770b50715fb2cbc9b07aef7d94b218f13c66a6a3541"
+        },
+        "index.html": {
+          "before": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\c3\\c3976db7efb697aba38a20c742293376c6458b9274db2539b16a193c40e8ec2e",
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\27\\27f6a442172961c21fb4a7e2fcd0868ebf6111c69a50b13dd976cd3838479494"
+        }
+      }
+    },
+    "0329471f-3596-42f4-9246-cdd40b89e929": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1792806063127,
+      "endedAt": 1792806063135,
+      "files": {
+        "compositions/card.html": {
+          "before": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\38\\381cc4243aa7a90820fcc770b50715fb2cbc9b07aef7d94b218f13c66a6a3541",
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\ff\\ff86da8d13f6c632f2e1af7e67d0f0c24393ef01660a26e7c264b3b7c55752ea"
+        },
+        "index.html": {
+          "before": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\27\\27f6a442172961c21fb4a7e2fcd0868ebf6111c69a50b13dd976cd3838479494",
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\fb\\fbeb034af286a25df9fd06b760cd749e7a9a1743910c86f6ef1599a0f870c548"
+        }
+      }
+    },
+    "4c14685b-0ed2-48e6-b259-6e17477adbd1": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1792806537190,
+      "endedAt": 1792806537191,
+      "files": {
+        "compositions/card.html": {
+          "before": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\ff\\ff86da8d13f6c632f2e1af7e67d0f0c24393ef01660a26e7c264b3b7c55752ea",
+          "after": "C:\\Users\\manaf\\.cache\\hyperframes\\history\\acfc8bca-fa5c-417a-ad25-d750f7e0397b\\blobs\\8d\\8d5db12144a2da9e46e8c15aed9b35337654ef484e4e442ee2ac91afb3801fc2"
+        }
+      }
+    }
+  },
+  "checks": {
+    "latest": {
+      "revision": "0329471f-3596-42f4-9246-cdd40b89e929",
+      "id": "f11a106e-61f0-4ce0-9b39-bdbdea910d94"
+    },
+    "revisions": {
+      "04eb5705-ca59-4e05-a7ae-b20df44a8233": [
+        {
+          "id": "703d62f5-2e33-4839-96bf-d3a7b807513e",
+          "scope": "project",
+          "metadata": {
+            "ok": true,
+            "browserSkipped": false,
+            "options": {
+              "samples": 9,
+              "atTransitions": false,
+              "maxIssues": 80,
+              "collapseStatic": true,
+              "tolerance": 2,
+              "timeout": 3000,
+              "contrast": true,
+              "strict": false,
+              "snapshots": false,
+              "browserGpuMode": "auto"
+            }
+          },
+          "createdAt": 1792805763774,
+          "contentHash": "12807b0f0fb24fa1e8da4587467da4cc4a80f2b2e2bce3e8bf2899ba9c59ad73",
+          "revision": "04eb5705-ca59-4e05-a7ae-b20df44a8233",
+          "inputFingerprint": "3a3642c610369ee39fccf26b22ed82b45c5c4f4ba7735a0bdca22c1e801adce6",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "a528c83b-73f4-4889-802e-730cd9fe3869"
+        }
+      ],
+      "7642c352-35ac-4a0c-abc5-86c17cddebc0": [
+        {
+          "id": "cffc8ee5-7019-4c4f-942a-c1ff2801223f",
+          "scope": "project",
+          "metadata": {
+            "ok": true,
+            "browserSkipped": false,
+            "options": {
+              "samples": 9,
+              "atTransitions": false,
+              "maxIssues": 80,
+              "collapseStatic": true,
+              "tolerance": 2,
+              "timeout": 3000,
+              "contrast": true,
+              "strict": false,
+              "snapshots": false,
+              "browserGpuMode": "auto"
+            }
+          },
+          "createdAt": 1792805882577,
+          "contentHash": "3ece96604f5b80c3e1326a654574956ab48dd1d879ce06bb18de7161eeb243e4",
+          "revision": "7642c352-35ac-4a0c-abc5-86c17cddebc0",
+          "inputFingerprint": "f709b24afd04c5d5118478f9869c75a851b16af43567e5b3fd00b9686f0af4e7",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "7dc4b122-a830-4db9-ad94-9728087909e7"
+        }
+      ],
+      "e58037a9-f9be-414d-876a-277e8c4870d9": [
+        {
+          "id": "1c38d26c-0e7d-4815-887e-9231ff15532e",
+          "scope": "project",
+          "metadata": {
+            "ok": true,
+            "browserSkipped": false,
+            "options": {
+              "samples": 9,
+              "atTransitions": false,
+              "maxIssues": 80,
+              "collapseStatic": true,
+              "tolerance": 2,
+              "timeout": 3000,
+              "contrast": true,
+              "strict": false,
+              "snapshots": false,
+              "browserGpuMode": "auto"
+            }
+          },
+          "createdAt": 1792805921313,
+          "contentHash": "772d06f7eeb93a26d878c48a6b414472b440c670f52d424550bf496b58740a9a",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        }
+      ],
+      "0329471f-3596-42f4-9246-cdd40b89e929": [
+        {
+          "id": "f11a106e-61f0-4ce0-9b39-bdbdea910d94",
+          "scope": "project",
+          "report": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\checks\\f11a106e-61f0-4ce0-9b39-bdbdea910d94.json",
+          "metadata": {
+            "ok": true,
+            "browserSkipped": false,
+            "options": {
+              "samples": 9,
+              "atTransitions": false,
+              "maxIssues": 80,
+              "collapseStatic": true,
+              "tolerance": 2,
+              "timeout": 3000,
+              "contrast": true,
+              "strict": false,
+              "snapshots": false,
+              "browserGpuMode": "auto"
+            }
+          },
+          "createdAt": 1792806067467,
+          "contentHash": "ede4ffd076ee8c41a3bc08d0478a0c757c94db7570507bd1298da436e592fb9b",
+          "revision": "0329471f-3596-42f4-9246-cdd40b89e929",
+          "inputFingerprint": "e30f6540401e248e1aa89812818bb0b52196e308f181abe5bd80a2105e2de698",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision"
+        }
+      ]
+    },
+    "unversioned": [
+      {
+        "id": "7063cd30-e0d1-4168-a0bb-0ae21d8d7053",
+        "scope": "project",
+        "report": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\checks\\7063cd30-e0d1-4168-a0bb-0ae21d8d7053.json",
+        "metadata": {
+          "ok": true,
+          "browserSkipped": false,
+          "options": {
+            "samples": 9,
+            "atTransitions": false,
+            "maxIssues": 80,
+            "collapseStatic": true,
+            "tolerance": 2,
+            "timeout": 3000,
+            "contrast": true,
+            "strict": false,
+            "snapshots": false,
+            "browserGpuMode": "auto"
+          }
+        },
+        "createdAt": 1792805636270,
+        "contentHash": "936d1d583eb0637b7d551c010869acb200c727e57aac83d4ba423d515f951c30",
+        "revision": null,
+        "inputFingerprint": "f1c4980662665dd4171361f8870a5d6b615800d541cfcb7587b9eec3605ee559",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "id": "400d9164-1fda-498e-bcbb-491a4f7fcfd8",
+        "scope": "project",
+        "report": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\checks\\400d9164-1fda-498e-bcbb-491a4f7fcfd8.json",
+        "metadata": {
+          "ok": true,
+          "browserSkipped": false,
+          "options": {
+            "samples": 9,
+            "atTransitions": false,
+            "maxIssues": 80,
+            "collapseStatic": true,
+            "tolerance": 2,
+            "timeout": 3000,
+            "contrast": true,
+            "strict": false,
+            "snapshots": false,
+            "browserGpuMode": "auto"
+          }
+        },
+        "createdAt": 1792805646699,
+        "contentHash": "936d1d583eb0637b7d551c010869acb200c727e57aac83d4ba423d515f951c30",
+        "revision": null,
+        "inputFingerprint": "f1c4980662665dd4171361f8870a5d6b615800d541cfcb7587b9eec3605ee559",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      }
+    ]
+  },
+  "snapshots": {
+    "latest": {
+      "revision": "0329471f-3596-42f4-9246-cdd40b89e929",
+      "id": "31b05d09-3ba1-4735-90fe-acfa7433c3c2-4"
+    },
+    "revisions": {
+      "04eb5705-ca59-4e05-a7ae-b20df44a8233": [
+        {
+          "scope": "full",
+          "id": "140d3f73-eead-4b96-aa91-c21066687af7-0",
+          "time": 1.4,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805768630,
+          "contentHash": "e5f31ae4225e678d3e200edf1943721f836bbcc4e7a54be5fb814dd86fd890ae",
+          "revision": "04eb5705-ca59-4e05-a7ae-b20df44a8233",
+          "inputFingerprint": "3a3642c610369ee39fccf26b22ed82b45c5c4f4ba7735a0bdca22c1e801adce6",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "a528c83b-73f4-4889-802e-730cd9fe3869"
+        },
+        {
+          "scope": "full",
+          "id": "140d3f73-eead-4b96-aa91-c21066687af7-1",
+          "time": 1.9,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805768630,
+          "contentHash": "81f787ccd7df3e1507bb46b3d9328b81b053de95c6bd0637e6db4cf9d84def5f",
+          "revision": "04eb5705-ca59-4e05-a7ae-b20df44a8233",
+          "inputFingerprint": "3a3642c610369ee39fccf26b22ed82b45c5c4f4ba7735a0bdca22c1e801adce6",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "a528c83b-73f4-4889-802e-730cd9fe3869"
+        },
+        {
+          "scope": "full",
+          "id": "140d3f73-eead-4b96-aa91-c21066687af7-2",
+          "time": 2.8,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805768630,
+          "contentHash": "7078056a3e3689e84773e1f3a590c9ed2b42f8037f652c3378d3ac26b6ab0052",
+          "revision": "04eb5705-ca59-4e05-a7ae-b20df44a8233",
+          "inputFingerprint": "3a3642c610369ee39fccf26b22ed82b45c5c4f4ba7735a0bdca22c1e801adce6",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "a528c83b-73f4-4889-802e-730cd9fe3869"
+        },
+        {
+          "scope": "full",
+          "id": "140d3f73-eead-4b96-aa91-c21066687af7-3",
+          "time": 4.8,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805768630,
+          "contentHash": "7bd2716a0310e9d651f9a4199ccd9b4326a284253f51f316c079d9212e2bfb30",
+          "revision": "04eb5705-ca59-4e05-a7ae-b20df44a8233",
+          "inputFingerprint": "3a3642c610369ee39fccf26b22ed82b45c5c4f4ba7735a0bdca22c1e801adce6",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "a528c83b-73f4-4889-802e-730cd9fe3869"
+        }
+      ],
+      "7642c352-35ac-4a0c-abc5-86c17cddebc0": [
+        {
+          "scope": "full",
+          "id": "b2a71ab3-cde1-4ee8-936f-ee8ba50cdb83-0",
+          "time": 3,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805887930,
+          "contentHash": "270bee122ad6b000f9053a9135d3949a6e1bfb75740d604fde58681d7d9edf3a",
+          "revision": "7642c352-35ac-4a0c-abc5-86c17cddebc0",
+          "inputFingerprint": "f709b24afd04c5d5118478f9869c75a851b16af43567e5b3fd00b9686f0af4e7",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "7dc4b122-a830-4db9-ad94-9728087909e7"
+        },
+        {
+          "scope": "full",
+          "id": "b2a71ab3-cde1-4ee8-936f-ee8ba50cdb83-1",
+          "time": 4.3,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805887931,
+          "contentHash": "b34a63884b66413f0437e23262c6e51e0e1923dc187c1bc4f196aae32c32f88f",
+          "revision": "7642c352-35ac-4a0c-abc5-86c17cddebc0",
+          "inputFingerprint": "f709b24afd04c5d5118478f9869c75a851b16af43567e5b3fd00b9686f0af4e7",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "7dc4b122-a830-4db9-ad94-9728087909e7"
+        },
+        {
+          "scope": "full",
+          "id": "b2a71ab3-cde1-4ee8-936f-ee8ba50cdb83-2",
+          "time": 5,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805887931,
+          "contentHash": "604537ef8271400fb96354e4b32933f1d521a8b8f7f40634957db0a180e88b10",
+          "revision": "7642c352-35ac-4a0c-abc5-86c17cddebc0",
+          "inputFingerprint": "f709b24afd04c5d5118478f9869c75a851b16af43567e5b3fd00b9686f0af4e7",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "7dc4b122-a830-4db9-ad94-9728087909e7"
+        },
+        {
+          "scope": "full",
+          "id": "b2a71ab3-cde1-4ee8-936f-ee8ba50cdb83-3",
+          "time": 6.6,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805887931,
+          "contentHash": "bbb1b7f4e832b5a261cdd0da6a35da9955863f3dc381e6899d9b7f263aed7f28",
+          "revision": "7642c352-35ac-4a0c-abc5-86c17cddebc0",
+          "inputFingerprint": "f709b24afd04c5d5118478f9869c75a851b16af43567e5b3fd00b9686f0af4e7",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "7dc4b122-a830-4db9-ad94-9728087909e7"
+        },
+        {
+          "scope": "full",
+          "id": "b2a71ab3-cde1-4ee8-936f-ee8ba50cdb83-4",
+          "time": 9.1,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805887932,
+          "contentHash": "efd9d3d1825488c0cc21095d853c3149a06daf1916b04b0cb9a9ef591863e6a6",
+          "revision": "7642c352-35ac-4a0c-abc5-86c17cddebc0",
+          "inputFingerprint": "f709b24afd04c5d5118478f9869c75a851b16af43567e5b3fd00b9686f0af4e7",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "7dc4b122-a830-4db9-ad94-9728087909e7"
+        },
+        {
+          "scope": "full",
+          "id": "b2a71ab3-cde1-4ee8-936f-ee8ba50cdb83-5",
+          "time": 10,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805887932,
+          "contentHash": "83e32837f348da0c85b4250130c2dcff21455147ee3d4ccdebe2bc1dc92edcb0",
+          "revision": "7642c352-35ac-4a0c-abc5-86c17cddebc0",
+          "inputFingerprint": "f709b24afd04c5d5118478f9869c75a851b16af43567e5b3fd00b9686f0af4e7",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "7dc4b122-a830-4db9-ad94-9728087909e7"
+        },
+        {
+          "scope": "full",
+          "id": "b2a71ab3-cde1-4ee8-936f-ee8ba50cdb83-6",
+          "time": 11.3,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805887932,
+          "contentHash": "263776325bb5e437833d489ce3dbc61ff630500f12b2a8cb97d2029487492cea",
+          "revision": "7642c352-35ac-4a0c-abc5-86c17cddebc0",
+          "inputFingerprint": "f709b24afd04c5d5118478f9869c75a851b16af43567e5b3fd00b9686f0af4e7",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "7dc4b122-a830-4db9-ad94-9728087909e7"
+        },
+        {
+          "scope": "full",
+          "id": "b2a71ab3-cde1-4ee8-936f-ee8ba50cdb83-7",
+          "time": 11.155,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805887933,
+          "contentHash": "263776325bb5e437833d489ce3dbc61ff630500f12b2a8cb97d2029487492cea",
+          "revision": "7642c352-35ac-4a0c-abc5-86c17cddebc0",
+          "inputFingerprint": "f709b24afd04c5d5118478f9869c75a851b16af43567e5b3fd00b9686f0af4e7",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "7dc4b122-a830-4db9-ad94-9728087909e7"
+        }
+      ],
+      "e58037a9-f9be-414d-876a-277e8c4870d9": [
+        {
+          "scope": "full",
+          "id": "c7793165-7a0d-4fc1-8419-f3634e674a2e-0",
+          "time": 1.6,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805926453,
+          "contentHash": "fd02b461336c93a080d8d31db939b712e0ba33bac3b2be3921682f2215b59516",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "c7793165-7a0d-4fc1-8419-f3634e674a2e-1",
+          "time": 2.5,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805926454,
+          "contentHash": "b3ac0cc2da53fc6ba00d3134c054a2c662e6a35aa2efe844d659c7dbe94c2d9c",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "c7793165-7a0d-4fc1-8419-f3634e674a2e-2",
+          "time": 3.6,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805926454,
+          "contentHash": "d4b6aec99b78512ad832d19a0458e63a99373eb64aee635144c1110dffed9503",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "c7793165-7a0d-4fc1-8419-f3634e674a2e-3",
+          "time": 4.8,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805926455,
+          "contentHash": "b8760358f18bd43bf55838c726b9c8c8c109ea0eef8db93b3323c466a9c8400c",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "c7793165-7a0d-4fc1-8419-f3634e674a2e-4",
+          "time": 7.5,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805926456,
+          "contentHash": "00ba7616b62db6f872f530459b7bd52e87d5a95c51f76bb674ed9eb72d19de9f",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "c7793165-7a0d-4fc1-8419-f3634e674a2e-5",
+          "time": 9.5,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805926457,
+          "contentHash": "f2be943a6af9f70fa91b336c3c9b8de3c2a41b82a712b930f7fca532305272e1",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "c7793165-7a0d-4fc1-8419-f3634e674a2e-6",
+          "time": 13.5,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805926458,
+          "contentHash": "b8760358f18bd43bf55838c726b9c8c8c109ea0eef8db93b3323c466a9c8400c",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "c7793165-7a0d-4fc1-8419-f3634e674a2e-7",
+          "time": 13.58,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805926458,
+          "contentHash": "b8760358f18bd43bf55838c726b9c8c8c109ea0eef8db93b3323c466a9c8400c",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "1ac623ca-d235-4225-9675-b658e4f11577-0",
+          "time": 8.1,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805937436,
+          "contentHash": "e8fd7a39b1c5aaeac5d97101bdd73bd4c8770eaa57da31b37529dc6a51de848b",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "1ac623ca-d235-4225-9675-b658e4f11577-1",
+          "time": 12.2,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805937437,
+          "contentHash": "dfb0cd9322e493450ddc4c8756ea2d28f0d52fec672f07ad1df60f10acdd963d",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        },
+        {
+          "scope": "full",
+          "id": "1ac623ca-d235-4225-9675-b658e4f11577-2",
+          "time": 13.58,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792805937438,
+          "contentHash": "b8760358f18bd43bf55838c726b9c8c8c109ea0eef8db93b3323c466a9c8400c",
+          "revision": "e58037a9-f9be-414d-876a-277e8c4870d9",
+          "inputFingerprint": "bbca57ff73991e343d64821ddc8746fa74066d07e31a7b55da79bb1ddad8c91d",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision",
+          "status": "cleaned",
+          "cleanedAfterRender": "56801e0d-1288-4d86-b9a7-69c0b796e301"
+        }
+      ],
+      "0329471f-3596-42f4-9246-cdd40b89e929": [
+        {
+          "scope": "full",
+          "id": "31b05d09-3ba1-4735-90fe-acfa7433c3c2-0",
+          "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\ab2f5ccd-8548-4579-8236-c79b977c25b5\\frame-00-at-2.3s.png",
+          "time": 2.3,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792806073073,
+          "contentHash": "50f76565dafb97e53385d2d14d8fe4cc0da7862d8a9d50009d6ff0c6cfc19e62",
+          "revision": "0329471f-3596-42f4-9246-cdd40b89e929",
+          "inputFingerprint": "e30f6540401e248e1aa89812818bb0b52196e308f181abe5bd80a2105e2de698",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision"
+        },
+        {
+          "scope": "full",
+          "id": "31b05d09-3ba1-4735-90fe-acfa7433c3c2-1",
+          "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\ab2f5ccd-8548-4579-8236-c79b977c25b5\\frame-01-at-3.2s.png",
+          "time": 3.2,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792806073075,
+          "contentHash": "3ee76d3909c66befe456983220b180eca035503ee631e1896ed7be5c6d38dd16",
+          "revision": "0329471f-3596-42f4-9246-cdd40b89e929",
+          "inputFingerprint": "e30f6540401e248e1aa89812818bb0b52196e308f181abe5bd80a2105e2de698",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision"
+        },
+        {
+          "scope": "full",
+          "id": "31b05d09-3ba1-4735-90fe-acfa7433c3c2-2",
+          "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\ab2f5ccd-8548-4579-8236-c79b977c25b5\\frame-02-at-5s.png",
+          "time": 5,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792806073076,
+          "contentHash": "068612fe88f58ecc6df92f4de24cd5dd8e1742fe3b660ab02049749e00dede88",
+          "revision": "0329471f-3596-42f4-9246-cdd40b89e929",
+          "inputFingerprint": "e30f6540401e248e1aa89812818bb0b52196e308f181abe5bd80a2105e2de698",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision"
+        },
+        {
+          "scope": "full",
+          "id": "31b05d09-3ba1-4735-90fe-acfa7433c3c2-3",
+          "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\ab2f5ccd-8548-4579-8236-c79b977c25b5\\frame-03-at-9.8s.png",
+          "time": 9.8,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792806073076,
+          "contentHash": "b8760358f18bd43bf55838c726b9c8c8c109ea0eef8db93b3323c466a9c8400c",
+          "revision": "0329471f-3596-42f4-9246-cdd40b89e929",
+          "inputFingerprint": "e30f6540401e248e1aa89812818bb0b52196e308f181abe5bd80a2105e2de698",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision"
+        },
+        {
+          "scope": "full",
+          "id": "31b05d09-3ba1-4735-90fe-acfa7433c3c2-4",
+          "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\ab2f5ccd-8548-4579-8236-c79b977c25b5\\frame-04-at-9.7s.png",
+          "time": 9.7,
+          "metadata": {
+            "width": 1080,
+            "height": 1920,
+            "zoomScale": 1,
+            "browserGpuMode": "auto",
+            "warnings": [],
+            "partial": false
+          },
+          "createdAt": 1792806073077,
+          "contentHash": "b8760358f18bd43bf55838c726b9c8c8c109ea0eef8db93b3323c466a9c8400c",
+          "revision": "0329471f-3596-42f4-9246-cdd40b89e929",
+          "inputFingerprint": "e30f6540401e248e1aa89812818bb0b52196e308f181abe5bd80a2105e2de698",
+          "inputScope": "local-project-files",
+          "attribution": "recorded-revision"
+        }
+      ]
+    },
+    "unversioned": [
+      {
+        "scope": "full",
+        "id": "e6440275-300a-41c3-a215-7d95d9a1fad4-0",
+        "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\5a377236-d0aa-41cc-b116-7c9f91631d60\\frame-00-at-0.5s.png",
+        "time": 0.5,
+        "metadata": {
+          "width": 1080,
+          "height": 1920,
+          "zoomScale": 1,
+          "browserGpuMode": "auto",
+          "warnings": [],
+          "partial": false
+        },
+        "createdAt": 1792805651502,
+        "contentHash": "6d7c803f162a1d60df98b6e1185add2055ecf23f46c3ee10d1bee4ec56d3ded1",
+        "revision": null,
+        "inputFingerprint": "f1c4980662665dd4171361f8870a5d6b615800d541cfcb7587b9eec3605ee559",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "scope": "full",
+        "id": "e6440275-300a-41c3-a215-7d95d9a1fad4-1",
+        "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\5a377236-d0aa-41cc-b116-7c9f91631d60\\frame-01-at-1.5s.png",
+        "time": 1.5,
+        "metadata": {
+          "width": 1080,
+          "height": 1920,
+          "zoomScale": 1,
+          "browserGpuMode": "auto",
+          "warnings": [],
+          "partial": false
+        },
+        "createdAt": 1792805651502,
+        "contentHash": "60d2f43231fd649da496147c08b8b33e65dbd28faebf331cca32157b8db813ea",
+        "revision": null,
+        "inputFingerprint": "f1c4980662665dd4171361f8870a5d6b615800d541cfcb7587b9eec3605ee559",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "scope": "full",
+        "id": "e6440275-300a-41c3-a215-7d95d9a1fad4-2",
+        "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\5a377236-d0aa-41cc-b116-7c9f91631d60\\frame-02-at-2.5s.png",
+        "time": 2.5,
+        "metadata": {
+          "width": 1080,
+          "height": 1920,
+          "zoomScale": 1,
+          "browserGpuMode": "auto",
+          "warnings": [],
+          "partial": false
+        },
+        "createdAt": 1792805651502,
+        "contentHash": "b3d829836ddba53da9c0baf28a230e88c5b2e249117559027d76068a1958a0f3",
+        "revision": null,
+        "inputFingerprint": "f1c4980662665dd4171361f8870a5d6b615800d541cfcb7587b9eec3605ee559",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "scope": "full",
+        "id": "e6440275-300a-41c3-a215-7d95d9a1fad4-3",
+        "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\5a377236-d0aa-41cc-b116-7c9f91631d60\\frame-03-at-3.1s.png",
+        "time": 3.1,
+        "metadata": {
+          "width": 1080,
+          "height": 1920,
+          "zoomScale": 1,
+          "browserGpuMode": "auto",
+          "warnings": [],
+          "partial": false
+        },
+        "createdAt": 1792805651502,
+        "contentHash": "4d7cc6b9c26c2289b9a667bd4758f39c877e68972bd24e3096525f45ceebbaff",
+        "revision": null,
+        "inputFingerprint": "f1c4980662665dd4171361f8870a5d6b615800d541cfcb7587b9eec3605ee559",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      },
+      {
+        "scope": "full",
+        "id": "e6440275-300a-41c3-a215-7d95d9a1fad4-4",
+        "image": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\.hyperframes\\artifacts\\snapshots\\5a377236-d0aa-41cc-b116-7c9f91631d60\\frame-04-at-4.8s.png",
+        "time": 4.8,
+        "metadata": {
+          "width": 1080,
+          "height": 1920,
+          "zoomScale": 1,
+          "browserGpuMode": "auto",
+          "warnings": [],
+          "partial": false
+        },
+        "createdAt": 1792805651502,
+        "contentHash": "6610be2d3308b8715ade6116d6074f08e425caf35aea2d32e23f500e093c2d1d",
+        "revision": null,
+        "inputFingerprint": "f1c4980662665dd4171361f8870a5d6b615800d541cfcb7587b9eec3605ee559",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      }
+    ]
+  },
+  "renders": {
+    "latest": {
+      "id": "56801e0d-1288-4d86-b9a7-69c0b796e301",
+      "completedAt": 1792806554595,
+      "output": "C:\\Users\\manaf\\Desktop\\Claude builds\\Islam Dubbing\\islam-dubbing\\endcard\\renders\\deendub_endcard_vertical.mp4",
+      "status": "completed",
+      "revision": "4c14685b-0ed2-48e6-b259-6e17477adbd1"
+    },
+    "retainedRevisions": [
+      "4c14685b-0ed2-48e6-b259-6e17477adbd1",
+      "0329471f-3596-42f4-9246-cdd40b89e929"
+    ]
+  },
+  "pendingArtifactCleanup": []
+}

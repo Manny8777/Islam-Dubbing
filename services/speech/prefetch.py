@@ -15,4 +15,6 @@ print("Kokoro voices…", flush=True)
 from huggingface_hub import snapshot_download  # noqa: E402
 
 snapshot_download("hexgrad/Kokoro-82M", allow_patterns=["*.json", "*.pth", "voices/b*.pt", "voices/a*.pt"])
+print("Nemotron 3 Diarization (who speaks when)…", flush=True)
+snapshot_download("nvidia/Nemotron-3-Diarization")
 print("Speech models ready.", flush=True)

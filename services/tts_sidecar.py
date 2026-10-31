@@ -1,8 +1,9 @@
-"""Expressive voice engines (Chatterbox, IndexTTS-2.5, Breeze TTS 2), each run in its own Python environment.
+"""Expressive voice engines (Chatterbox, IndexTTS-2.5, Breeze TTS 2, OmniVoice), each run in its own Python environment.
 
 They pin different torch / transformers versions than the main speech engine, so each runs as a separate
-process with this same file:   <engine python> tts_sidecar.py   with ENGINE=chatterbox, indextts or breeze
-(the dubbing app starts them on demand, see dubber/engines.py).
+process with this same file:   <engine python> tts_sidecar.py   with ENGINE=chatterbox, indextts, breeze or omnivoice
+(the dubbing app starts them on demand, see dubber/engines.py). OmniVoice (k2-fsa, CC-BY-NC weights) runs in
+VoiceStudio's environment with its downloaded snapshot (OMNIVOICE_MODEL).
 
 API (PORT env var, default 49172):
   GET  /health    status and whether the model is loaded
@@ -32,6 +33,7 @@ from fastapi.responses import JSONResponse, Response
 ENGINE = os.environ.get("ENGINE", "chatterbox")
 INDEXTTS_DIR = os.environ.get("INDEXTTS_DIR", "")
 BREEZE_DIR = os.environ.get("BREEZE_DIR", "")     # holds code/ (breeze-tts repo) and breeze-tts-2/ (weights)
+OMNIVOICE_MODEL = os.environ.get("OMNIVOICE_MODEL", "k2-fsa/OmniVoice")   # repo id or a local snapshot folder
 app = FastAPI(title=f"tts sidecar ({ENGINE})")
 lock = threading.Lock()
 state = {"model": None, "vc": None}
@@ -60,6 +62,10 @@ def load():
             update_generation_config_for_breeze(model)
             cfg = FastStreamingConfig(max_new_tokens=1500, max_seq_len=2048, fast_all=False, repetition_penalty=1.1)
             state["model"] = (tok, model, audio_tok, FastBreezeStreamingRuntime(model, audio_tok, cfg, tokenizer=tok))
+        elif ENGINE == "omnivoice":
+            from omnivoice.models.omnivoice import OmniVoice
+            state["model"] = OmniVoice.from_pretrained(OMNIVOICE_MODEL, device_map="cuda", dtype=torch.float16,
+                                                       load_asr=False)
         else:
             from indextts.infer_v2_5 import IndexTTS2
             ck = os.path.join(INDEXTTS_DIR, "checkpoints")
@@ -92,6 +98,13 @@ def synth(text, ref, emo, emotion, seed, speed, accent=None, ref_text="", instru
         return wav.squeeze(0).cpu().numpy().astype(np.float32), m.sr
     m = load()
     _seed(seed)
+    if ENGINE == "omnivoice":
+        # VoiceStudio's settings: 16 decoding steps, guidance 2.0, silence trimmed. It clones from the sample and its
+        # exact transcript (no transcript would need OmniVoice's own Whisper, which isn't loaded).
+        wav = m.generate(text=text, language=language or "en", ref_audio=ref, ref_text=ref_text or None,
+                         speed=speed if speed and abs(speed - 1.0) > 0.01 else None,
+                         num_step=16, guidance_scale=2.0, postprocess_output=True)[0]
+        return wav.squeeze(0).float().cpu().numpy().astype(np.float32), m.sampling_rate
     if ENGINE == "breeze":
         from breeze_infer.runtime import set_all_seeds
         from breeze_infer.templates import get_template, prepare_inputs, select_template_name

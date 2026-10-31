@@ -1,0 +1,312 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Sakkal Majalla";
+      src: url("assets/fonts/majallab.ttf");
+      font-weight: 700;
+    }
+    @font-face {
+      font-family: "Mehr Nastaliq";
+      src: url("assets/fonts/MehrNastaliq.ttf");
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      --ground: #0a0c14;
+      --lime: #c5fa14;
+      --ink: #fbfaf6;
+      --quiet: #a3a9b6;
+      background: var(--ground);
+      font-family: "Outfit", sans-serif;
+      overflow: hidden;
+    }
+    #card-glow {
+      position: absolute;
+      left: 560px;
+      top: 40%;
+      width: 1400px;
+      height: 1400px;
+      margin: -700px 0 0 -700px;
+      background: radial-gradient(circle, rgba(197, 250, 20, 0.16) 0%, rgba(197, 250, 20, 0) 60%);
+    }
+    #card-mark {
+      position: absolute;
+      left: 560px;
+      top: 130px;
+      width: 300px;
+      margin-left: -150px;
+    }
+    #card-word-wrap {
+      position: absolute;
+      left: 560px;
+      top: 440px;
+      width: 600px;
+      margin-left: -300px;
+    }
+    #card-word {
+      display: block;
+      width: 100%;
+    }
+    #card-buttons {
+      position: absolute;
+      left: 1120px;
+      width: 600px;
+      top: 326px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 28px;
+    }
+    .card-btn {
+      position: relative;
+      height: 120px;
+      width: 520px;
+      border-radius: 60px;
+      font-size: 56px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    #card-like {
+      border: 5px solid var(--lime);
+      color: var(--lime);
+    }
+    #card-follow {
+      background: var(--lime);
+      color: var(--ground);
+    }
+    #card-repost {
+      border: 5px solid var(--lime);
+      color: var(--lime);
+    }
+    .card-label {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+    }
+    .card-label svg {
+      width: 54px;
+      height: 54px;
+      flex: none;
+    }
+    #card-hadith {
+      position: absolute;
+      left: 60px;
+      width: 1000px;
+      top: 600px;
+      height: 360px;
+    }
+    #card-rule {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      width: 90px;
+      height: 4px;
+      margin-left: -45px;
+      border-radius: 2px;
+      background: var(--lime);
+    }
+    #card-ar {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 30px;
+      text-align: center;
+      direction: rtl;
+      color: var(--ink);
+      font-family: "Sakkal Majalla", serif;
+      font-weight: 700;
+      font-size: 96px;
+      line-height: 1.2;
+    }
+    #card-ar span {
+      display: inline-block;
+    }
+    .card-tr {
+      position: absolute;
+      left: 40px;
+      right: 40px;
+      top: 160px;
+      height: 120px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      color: var(--lime);
+      font-size: 44px;
+      font-weight: 500;
+      line-height: 1.25;
+      text-wrap: balance;
+    }
+    #card-tr-ur {
+      direction: rtl;
+      font-family: "Mehr Nastaliq", serif;
+      font-size: 54px;
+      line-height: 1.9;
+    }
+    #card-tr-zh {
+      font-family: "Noto Sans JP", sans-serif;
+      font-weight: 700;
+      font-size: 60px;
+    }
+    #card-source {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 296px;
+      text-align: center;
+      color: var(--quiet);
+      font-size: 30px;
+      font-weight: 400;
+    }
+    #card-source b {
+      font-family: "Sakkal Majalla", serif;
+      font-weight: 700;
+      font-size: 46px;
+    }
+  </style>
+  <div id="root" data-composition-id="card" data-width="1920" data-height="1080">
+    <div id="card-glow" class="clip" data-layout-allow-overflow data-start="0" data-duration="10"></div>
+    <img id="card-mark" class="clip" data-start="0" data-duration="10" src="assets/mark.png" alt="deendub" />
+    <div id="card-word-wrap" class="clip" data-start="0" data-duration="10">
+      <img id="card-word" src="assets/wordmark.png" alt="deendub.com" />
+    </div>
+    <div id="card-buttons" class="clip" data-start="0" data-duration="10">
+      <div id="card-like" class="card-btn">
+        <div class="card-label">
+          <svg id="card-like-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round">
+            <path id="card-heart" d="M12 20.5s-7.5-4.6-9.2-9.3C1.7 8 3.7 4.5 7.2 4.5c2 0 3.6 1.1 4.8 2.8 1.2-1.7 2.8-2.8 4.8-2.8 3.5 0 5.5 3.5 4.4 6.7-1.7 4.7-9.2 9.3-9.2 9.3z" />
+          </svg>
+          <span data-var-text="like">Like</span>
+        </div>
+      </div>
+      <div id="card-follow" class="card-btn">
+        <div id="card-follow-a" class="card-label">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+          <span data-var-text="follow">Follow</span>
+        </div>
+        <div id="card-follow-b" class="card-label">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.5l4.5 4.5L19 7.5" />
+          </svg>
+          <span data-var-text="following">Following</span>
+        </div>
+      </div>
+      <div id="card-repost" class="card-btn">
+        <div class="card-label">
+          <svg id="card-repost-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17 2l3 3-3 3" />
+            <path d="M4 11V9a4 4 0 0 1 4-4h12" />
+            <path d="M7 22l-3-3 3-3" />
+            <path d="M20 13v2a4 4 0 0 1-4 4H4" />
+          </svg>
+          <span data-var-text="repost">Repost</span>
+        </div>
+      </div>
+    </div>
+    <div id="card-hadith" class="clip" data-start="0" data-duration="10">
+      <div id="card-rule"></div>
+      <div id="card-ar"><span>الدَّالُّ</span> <span>عَلَى</span> <span>الْخَيْرِ</span> <span>كَفَاعِلِهِ</span></div>
+      <div id="card-tr-fr" class="card-tr">Celui qui guide vers le bien est comme celui qui le fait.</div>
+      <div id="card-tr-es" class="card-tr">Quien guía hacia el bien es como quien lo hace.</div>
+      <div id="card-tr-ur" class="card-tr">نیکی کی راہ دکھانے والا اسے کرنے والے کی طرح ہے</div>
+      <div id="card-tr-de" class="card-tr">Wer zum Guten hinführt, ist wie der, der es tut.</div>
+      <div id="card-tr-pt" class="card-tr">Quem guia para o bem é como quem o pratica.</div>
+      <div id="card-tr-bs" class="card-tr">Onaj ko uputi na dobro je kao onaj ko ga učini.</div>
+      <div id="card-tr-zh" class="card-tr">指引善行的人，如同行善的人。</div>
+      <div id="card-tr-en2" class="card-tr">The one who guides to good is like the one who does it.</div>
+      <div id="card-source">Prophet Muhammad <b>ﷺ</b> · Tirmidhi</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    // Ground
+    tl.fromTo("#card-glow", { opacity: 0, scale: 0.8 }, { opacity: 1, scale: 1, duration: 1.2, ease: "power2.inOut" }, 0);
+    // The mark lands, then the name wipes in from it
+    tl.fromTo(
+      "#card-mark",
+      { opacity: 0, scale: 0.7, filter: "blur(14px)" },
+      { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.8, ease: "expo.out" },
+      0.15,
+    );
+    tl.fromTo(
+      "#card-word-wrap",
+      { clipPath: "inset(0% 100% 0% 0%)" },
+      { clipPath: "inset(0% 0% 0% 0%)", duration: 0.65, ease: "power3.out" },
+      0.6,
+    );
+    tl.fromTo("#card-word", { x: -40 }, { x: 0, duration: 0.65, ease: "power3.out" }, 0.6);
+    // Follow, then Repost, open one under the other
+    tl.fromTo(
+      ".card-btn",
+      { clipPath: "inset(0% 50% 0% 50% round 60px)", opacity: 0 },
+      { clipPath: "inset(0% 0% 0% 0% round 60px)", opacity: 1, duration: 0.6, stagger: 0.2, ease: "expo.out" },
+      0.95,
+    );
+    tl.fromTo(
+      "#card-like .card-label, #card-follow-a, #card-repost .card-label",
+      { filter: "blur(8px)", scale: 0.85 },
+      { filter: "blur(0px)", scale: 1, duration: 0.5, stagger: 0.2, ease: "expo.out" },
+      1.05,
+    );
+    tl.fromTo("#card-follow-b", { opacity: 0 }, { opacity: 0, duration: 0.01 }, 0);
+    // Like is tapped: it fills lime and the heart fills, with a pop
+    tl.fromTo("#card-like", { scale: 1 }, { scale: 0.9, duration: 0.09, ease: "power2.in" }, 1.75);
+    tl.fromTo("#card-like", { scale: 0.9 }, { scale: 1, duration: 0.35, ease: "back.out(2)" }, 1.84);
+    tl.fromTo(
+      "#card-like",
+      { backgroundColor: "rgba(197,250,20,0)", color: "#c5fa14" },
+      { backgroundColor: "rgba(197,250,20,1)", color: "#0a0c14", duration: 0.2, ease: "power2.out" },
+      1.84,
+    );
+    tl.fromTo("#card-heart", { fill: "rgba(10,12,20,0)" }, { fill: "rgba(10,12,20,1)", duration: 0.15 }, 1.84);
+    tl.fromTo("#card-like-icon", { scale: 1 }, { scale: 1.35, duration: 0.12, ease: "power2.out" }, 1.84);
+    tl.fromTo("#card-like-icon", { scale: 1.35 }, { scale: 1, duration: 0.3, ease: "back.out(2.5)" }, 1.96);
+    // Follow is tapped: it presses, and becomes "Following"
+    tl.fromTo("#card-follow", { scale: 1 }, { scale: 0.9, duration: 0.09, ease: "power2.in" }, 2.1);
+    tl.fromTo("#card-follow", { scale: 0.9 }, { scale: 1, duration: 0.35, ease: "back.out(2)" }, 2.19);
+    tl.fromTo("#card-follow-a", { opacity: 1, filter: "blur(0px)" }, { opacity: 0, filter: "blur(6px)", duration: 0.13 }, 2.19);
+    tl.fromTo(
+      "#card-follow-b",
+      { opacity: 0, filter: "blur(6px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.15, ease: "power4.out" },
+      2.26,
+    );
+    // Repost is tapped: it fills lime, and its arrows turn
+    tl.fromTo("#card-repost", { scale: 1 }, { scale: 0.9, duration: 0.09, ease: "power2.in" }, 2.45);
+    tl.fromTo("#card-repost", { scale: 0.9 }, { scale: 1, duration: 0.35, ease: "back.out(2)" }, 2.54);
+    tl.fromTo(
+      "#card-repost",
+      { backgroundColor: "rgba(197,250,20,0)", color: "#c5fa14" },
+      { backgroundColor: "rgba(197,250,20,1)", color: "#0a0c14", duration: 0.2, ease: "power2.out" },
+      2.54,
+    );
+    tl.fromTo("#card-repost-icon", { rotation: 0 }, { rotation: 360, duration: 0.7, ease: "power3.inOut" }, 2.5);
+    // The hadith: a rule draws, the Arabic comes in word by word (right to left), then its meaning in each language
+    tl.fromTo("#card-rule", { scaleX: 0 }, { scaleX: 1, duration: 0.5, ease: "expo.out" }, 2.85);
+    tl.fromTo(
+      "#card-ar span",
+      { opacity: 0, filter: "blur(8px)" },
+      { opacity: 1, filter: "blur(0px)", duration: 0.2, stagger: 0.12, ease: "power4.out" },
+      2.95,
+    );
+    tl.fromTo("#card-source", { opacity: 0 }, { opacity: 1, duration: 0.4, ease: "power2.out" }, 3.4);
+    const langs = ["fr", "es", "ur", "de", "pt", "bs", "zh", "en2"];
+    const first = 3.5;
+    const each = 0.7;
+    langs.forEach((l, i) => {
+      const id = "#card-tr-" + l;
+      const t = first + i * each;
+      tl.fromTo(id, { opacity: 0 }, { opacity: 0, duration: 0.01 }, 0);
+      tl.fromTo(id, { opacity: 0, filter: "blur(8px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.15, ease: "power4.out" }, t);
+      if (i < langs.length - 1) {
+        tl.fromTo(id, { opacity: 1, filter: "blur(0px)" }, { opacity: 0, filter: "blur(8px)", duration: 0.13, ease: "power2.in" }, t + each - 0.13);
+      }
+    });
+    window.__timelines["card"] = tl;
+  </script>
+</template>

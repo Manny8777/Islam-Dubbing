@@ -151,11 +151,11 @@ function LANG(j = state.job) {
 function wireUrlForm(form) {
   form.onsubmit = async e => {
     e.preventDefault();
-    const inp = $("input", form), url = inp.value.trim();
+    const inp = $("input", form), url = inp.value.trim(), part = $("input.part", form);
     if (!url) return inp.focus();
     const btn = $("button", form); btn.disabled = true;
     let j = null;
-    try { j = await api("/api/jobs/url", { method: "POST", json: { url, direction: newDir() } }); }
+    try { j = await api("/api/jobs/url", { method: "POST", json: { url, part: part?.value.trim(), direction: newDir() } }); if (part) part.value = ""; }
     catch (err) {
       if (err.status === 409 && err.detail?.job) {           // already in the app: open it instead of dubbing twice
         inp.value = ""; btn.disabled = false;
@@ -258,7 +258,8 @@ function showWelcome() {
     <span class="eyebrow">Your local dubbing studio</span><h1>One video. More languages.</h1>
     <p class="lead">Create a dub, review the words and voice, then publish to DeenDub.</p>
     <div class="bigdrop" id="bigDrop"><div class="ic">⬆</div><b>Drop videos here</b><div class="muted">or click to choose · mp4, mov, mkv, webm</div></div>
-    <form class="urlform" id="bigUrl"><input placeholder="…or paste a link: YouTube, X, TikTok, Instagram, Facebook" autocomplete="off"><button class="btn primary">Add link</button></form>
+    <form class="urlform" id="bigUrl"><input placeholder="…or paste a link: YouTube, X, TikTok, Instagram, Facebook" autocomplete="off"><button class="btn primary">Add link</button>
+      <input class="part" placeholder="Only part of it? e.g. 32:10-38:55 (optional)" autocomplete="off"></form>
     <div class="welcome-language"><label for="welcomeDir">Source language</label><select class="dirpick" id="welcomeDir">
       <option value="ar-en">Arabic source</option><option value="en-ar">English source</option></select><span class="muted">Choose the output languages and shared settings after adding your video.</span></div>
     <div class="steps4">
@@ -534,7 +535,36 @@ function renderSource() {
       ${j.source_url ? `<p class="source-link"><a href="${esc(j.source_url)}" target="_blank" rel="noopener noreferrer">Open source link ↗</a></p>` : ""}
       ${j.units.length ? `<button class="btn primary" data-workflow="review">Review this dub →</button>` : ""}
       ${j.caption_box ? `<p class="hint muted">Existing captions detected. Subtitle cover can be adjusted in Output.</p>` : ""}
+      ${transcriptSourceHtml(j, running)}
     </div></section>${languageSelectionHtml(j, running)}`;
+  $$("input[name=tsrc]").forEach(r => r.onchange = async () => {
+    const d = await act(() => api(`/api/jobs/${enc(j.id)}`, { method: "PATCH", json: { transcript_source: r.value } }));
+    if (d) { j.transcript_source = d.transcript_source; if (j.units.length) toast("Used the next time this video is transcribed (re-run from Transcribe)."); }
+  });
+  const dc = $("#detectCaps"); if (dc) dc.onclick = async () => {
+    dc.disabled = true; dc.textContent = "Checking…";
+    const d = await act(() => api(`/api/jobs/${enc(j.id)}/captions`, { method: "POST" }));
+    if (d && state.jobId === j.id) { state.job.caption_tracks = d.caption_tracks; renderSource(); }
+    else { dc.disabled = false; dc.textContent = "Check the video's captions"; }
+  };
+}
+// Where the transcript comes from: the local recogniser, or the video's own captions (uploaded by the creator, or
+// the platform's automatic ones), as found when the video was downloaded.
+function transcriptSourceHtml(j, running) {
+  if (!j.source_url) return "";
+  const t = j.caption_tracks, cur = j.transcript_source || "model";
+  if (!t) return `<div class="transcript-src"><b>Transcript</b>
+    <p class="hint muted">${running && !j.source ? "The video's captions are checked once it downloads." : "This video hasn't been checked for captions yet."}</p>
+    ${running && !j.source ? "" : `<button class="btn sm" id="detectCaps">Check the video's captions</button>`}</div>`;
+  const opt = (v, title, desc, ok = true) => `<label class="check ${ok ? "" : "muted"}"><input type="radio" name="tsrc" value="${v}" ${cur === v && ok ? "checked" : ""} ${ok && !running ? "" : "disabled"}>
+    <div><b>${title}</b><span>${desc}</span></div></label>`;
+  const found = [t.creator && "the creator's", t.auto && "auto-generated"].filter(Boolean);
+  return `<div class="transcript-src"><b>Transcript</b>
+    <p class="hint muted">${found.length ? `This video has ${found.join(" and ")} captions.` : "This video has no captions in its language."}</p>
+    ${opt("model", `Local models (${esc(asrName(runCfg().whisper_model))})`, "Transcribe the audio here, with the recogniser chosen in Settings.")}
+    ${opt("creator", "Creator's captions", t.creator ? "Captions the uploader added. Usually the most accurate." : "None on this video.", !!t.creator)}
+    ${opt("auto", "Auto-generated captions", t.auto ? "The platform's own speech recognition, with word timings." : "None on this video.", !!t.auto)}
+  </div>`;
 }
 function renderLanguages() {
   const j = state.job, running = j.task && ["running", "queued"].includes(j.task.state);
@@ -651,9 +681,9 @@ function renderProgress() {
 async function startDub() { return startRun("voice"); }
 
 // ------------------------------------------------------------------ experiment runs (right panel)
-const EXPRESSIVE = ["higgs", "indextts", "chatterbox", "breeze"];
+const EXPRESSIVE = ["higgs", "indextts", "chatterbox", "breeze", "omnivoice", "fish"];
 const STEP_KEYS = ["transcribe", "proofread", "translate", "voice"];
-const ENGINE_LABELS = { higgs: "Higgs Audio 3 · most natural (default)", indextts: "IndexTTS 2.5 · follows original", chatterbox: "Chatterbox · expressive", breeze: "Breeze TTS 2 · directed" };
+const ENGINE_LABELS = { higgs: "Higgs Audio 3 · most natural (default)", indextts: "IndexTTS 2.5 · follows original", chatterbox: "Chatterbox · expressive", breeze: "Breeze TTS 2 · directed", omnivoice: "OmniVoice · VoiceStudio's engine", fish: "Fish Audio · paid API, directed" };
 const RUN_KINDS = [
   ["transcribe", "🎙 Re-transcribe", "New transcript and speakers only; nothing is sent to Gemini"],
   ["full", "↻ Redo everything", "New transcript, speakers, translation and voices"],
@@ -718,7 +748,7 @@ async function renderRunPanel() {
   const running = j.task && ["running", "queued"].includes(j.task.state);
   const llms = [...new Set([...(o.llm || []), c.llm_model].filter(Boolean))];
   const allowedEngines = sharedVoiceEngines(state.tab === "output" ? selectedRerunLanguages(j) : selectedDubLanguages(j));
-  const speakers = Object.keys(c.voices || {});
+  const speakers = Object.keys(c.voices || {}).slice(0, 1);    // one voice setting for every detected speaker
   const mainModels = llms.filter(m => m === c.llm_model || /^(gemini-(pro|flash)-latest|claude-(sonnet|opus|haiku)-5-5)$/.test(m) || (!m.startsWith("gemini") && /aya|gemma|llama|qwen|command-r|swift/i.test(m)));
   const shownModels = state.allModels ? llms : mainModels;
   // Defaults handle the whole run; reveal only the current stage's controls on demand.
@@ -728,16 +758,16 @@ async function renderRunPanel() {
   const modelSel = (key, cur, extra = "") => `<select data-c="${key}">${extra}${(state.allModels ? llms : mainModels).concat(cur && !mainModels.includes(cur) && !state.allModels ? [cur] : []).map(m => opt(m, m, cur)).join("")}</select>`;
   const allBox = `<label class="ck" title="Also list coding models and every Gemini version"><input type="checkbox" class="allModels" ${state.allModels ? "checked" : ""}>Show all models</label>`;
   const voiceRows = speakers.map(sp => {
-      const v = c.voices[sp]; return `<div class="rp-voice" data-sp="${esc(sp)}"><b>${esc(sp)}</b>
-        <select class="v-eng" aria-label="${esc(sp)} shared voice engine">${[...new Set([...(o.tts_engines || EXPRESSIVE), v.engine].filter(Boolean))].map(e => `<option value="${esc(e)}" ${e === v.engine ? "selected" : ""} ${allowedEngines.includes(e) ? "" : "disabled"}>${esc((ENGINE_LABELS[e] || e).split(" · ")[0])}${allowedEngines.includes(e) ? "" : " · unavailable for selection"}</option>`).join("")}</select>
+      const v = c.voices[sp]; return `<div class="rp-voice" data-sp="${esc(sp)}"><b title="S1, S2, S3… as detected: each in their own voice">All speakers</b>
+        <select class="v-eng" aria-label="Voice engine for every speaker">${[...new Set([...(o.tts_engines || EXPRESSIVE), v.engine].filter(Boolean))].map(e => `<option value="${esc(e)}" ${e === v.engine ? "selected" : ""} ${allowedEngines.includes(e) ? "" : "disabled"}>${esc((ENGINE_LABELS[e] || e).split(" · ")[0])}${allowedEngines.includes(e) ? "" : " · unavailable for selection"}</option>`).join("")}</select>
         <select class="v-voice" title="Whose voice it uses">${opt("clone", "Speaker's own voice", v.voice)}${opt("anchor", "Speaker voice, neutral accent", v.voice)}${opt("clone_neutral", "Speaker voice, converted after", v.voice)}${o.voices.map(x => opt(x.id, x.label, v.voice)).join("")}</select>
         <input class="v-speed" type="number" min="0.7" max="1.4" step="0.05" value="${v.speed ?? 1}" title="Speed">
         <button class="btn sm ghost v-play" title="Hear this voice">▶</button></div>`; }).join("");
-  const voiceDetails = speakers.map(sp => { const v = c.voices[sp]; return `${v.voice === "clone_neutral" || v.voice === "anchor" ? `<div class="rp-row rp-base" data-sp="${esc(sp)}"><label title="Whose clear English pronunciation is used; the speaker's own timbre is put on top">${esc(sp)} base voice<select class="v-base">${o.voices.map(x => opt(x.id, x.label, v.base_voice || "bm_lewis")).join("")}</select></label>
+  const voiceDetails = speakers.map(sp => { const v = c.voices[sp]; return `${v.voice === "clone_neutral" || v.voice === "anchor" ? `<div class="rp-row rp-base" data-sp="${esc(sp)}"><label title="Whose clear English pronunciation is used; the speaker's own timbre is put on top">Base voice<select class="v-base">${o.voices.map(x => opt(x.id, x.label, v.base_voice || "bm_lewis")).join("")}</select></label>
           ${v.voice === "anchor" ? `<label class="ck" title="Also convert each finished line to the speaker's clean voice: closer to the speaker, slightly less natural"><input class="v-finalvc" type="checkbox" ${v.final_vc ? "checked" : ""}>Closer to the speaker</label>` : ""}</div>` : ""}
-        ${EXPRESSIVE.includes(v.engine) ? `<div class="rp-row rp-emo" data-sp="${esc(sp)}">${!["higgs", "breeze"].includes(v.engine) ? `<label title="${v.engine === "indextts" ? "How strongly the dub copies the delivery of the original Arabic line" : "0 calm · 0.5 natural · 1 very dramatic"}">${esc(sp)} emotion<input class="v-emo" type="number" min="0" max="1" step="0.1" value="${v.emotion ?? 0.6}"></label>` : ""}
+        ${EXPRESSIVE.includes(v.engine) ? `<div class="rp-row rp-emo" data-sp="${esc(sp)}">${!["higgs", "breeze", "omnivoice", "fish"].includes(v.engine) ? `<label title="${v.engine === "indextts" ? "How strongly the dub copies the delivery of the original Arabic line" : "0 calm · 0.5 natural · 1 very dramatic"}">Emotion<input class="v-emo" type="number" min="0" max="1" step="0.1" value="${v.emotion ?? 0.6}"></label>` : ""}
           ${v.engine === "indextts" ? `<label class="ck" title="Each English line copies the urgency or softness of the sheikh's original line"><input class="v-emo-orig" type="checkbox" ${v.emotion_from_original !== false ? "checked" : ""}>Follow the original's delivery</label>` : ""}
-          ${v.engine === "higgs" && v.voice === "clone" ? `<label class="ck" title="Higgs has no emotion setting: it copies the delivery of its voice sample. On: each line's sample ends with that line's own Arabic, so the English follows the energy and pace of that moment (the default)."><input class="v-follow-line" type="checkbox" ${v.follow_line !== false ? "checked" : ""}>Follow each line's emotion</label>` : ""}
+          ${v.voice === "clone" ? `<label class="ck" title="On (the default): each line is cloned from that line's own Arabic audio and its Arabic words, so the English carries that moment's crying, shouting, calm or joy. Off: every line uses the speaker's usual voice sample."><input class="v-follow-line" type="checkbox" ${v.follow_line !== false ? "checked" : ""}>Follow each line's emotion</label>` : ""}
           ${v.engine === "breeze" ? `<label class="ck" title="Each line is directed by how the speaker actually delivered it, as MOSS-Audio heard it in the original"><input class="v-tags" type="checkbox" ${(v.follow_tone ?? v.use_tags) !== false ? "checked" : ""}>Follow the heard tone</label>` : ""}
           ${v.engine === "chatterbox" ? `<label title="How much of the voice sample's accent carries into the English. 0 = neutral English, 1 = keep it. Empty = automatic.">Accent<input class="v-accent" type="number" min="0" max="1" step="0.1" placeholder="auto" value="${v.accent ?? ""}"></label>` : ""}</div>` : ""}`; }).join("");
   const sections = {
@@ -750,6 +780,7 @@ async function renderRunPanel() {
       <div class="rp-row"><label class="ck" title="Demucs turns music and room noise down before transcribing and voice cloning"><input type="checkbox" data-c="clean_audio" ${c.clean_audio !== false ? "checked" : ""}>Clean audio first</label>
         <label title="How far the background is turned down. -18 is gentle; -60 removes it">Background dB<input type="number" min="-60" max="-6" step="3" data-c="clean_background_db" value="${c.clean_background_db ?? -18}"></label></div>
       <div class="rp-row"><label class="ck" title="Tells speakers apart by their voice (S1, S2, S3…), each dubbed in their own voice. Untick: every line is S1 (one speaker)."><input type="checkbox" data-c="guess_speakers" ${c.guess_speakers ? "checked" : ""}>Detect speakers</label>
+        <label title="Nemotron: NVIDIA Nemotron 3 Diarization hears who speaks when, even quick back-and-forth. Voice fingerprints: the older detector (short voice windows grouped by likeness).">By<select data-c="speaker_detector">${opt("nemotron", "Nemotron 3", c.speaker_detector || "nemotron")}${opt("voice", "Voice fingerprints", c.speaker_detector || "nemotron")}</select></label>
         <label title="A silence at least this long counts as a pause">Pause (ms)<input type="number" min="150" max="1000" step="50" data-c="pause_ms" value="${c.pause_ms ?? 300}"></label></div></div>`,
     proofread: `<div class="rp-sec"><h4>Proofreading model</h4>
       <label>${modelSel("proof_model", c.proof_model, opt("", `Same as translator (${c.llm_model})`, c.proof_model || ""))}</label>${allBox}</div>
@@ -761,22 +792,22 @@ async function renderRunPanel() {
     translate: `<div class="rp-sec"><h4>Translator</h4>
       <label>${modelSel("llm_model", c.llm_model)}</label>${allBox}
       <label title="Blank = each model's own default (recommended). Gemini always uses Google's default.">Temperature<input type="number" min="0" max="2" step="0.05" data-c="temperature" placeholder="model default" value="${c.temperature ?? ""}"></label>
-      <label class="ck" title="Tasbeeh, tahleel, duas and recited verses are not translated in the voice: the speaker's own Arabic plays there, and the subtitles show the meaning"><input type="checkbox" data-c="keep_dhikr" ${c.keep_dhikr !== false ? "checked" : ""}>Keep dhikr in the speaker's Arabic</label>
       <label class="ck" title="MOSS-Audio listens to each line of the original and writes how it was delivered. Breeze voices follow it."><input type="checkbox" data-c="tone_from_audio" ${c.tone_from_audio !== false ? "checked" : ""}>Hear the tone from the audio</label>
       <div class="faint" style="font-size:11.5px">Its prompt is in Settings → Translation.</div></div>`,
-    voice: `<div class="rp-sec"><h4>Shared speaker voices</h4>${voiceRows}${voiceDetails}
+    voice: `<div class="rp-sec"><h4>Speaker voices</h4>${voiceRows}${voiceDetails}
       <label class="ck"><input type="checkbox" data-c="clean_reference" ${c.clean_reference ? "checked" : ""}>Clean the speaker's voice sample</label>
-      <div class="faint" style="font-size:11.5px">The same voice, speed and delivery choices apply to every selected language. Urdu requires Higgs 3.</div></div>
+      <div class="faint" style="font-size:11.5px">One setting for every speaker the detection finds (S1, S2, S3…), each cloned from their own voice, in every selected language. Urdu requires Higgs 3.</div></div>
       <div class="rp-sec"><h4>Recitation and dhikr</h4>
-      <label class="ck" title="On: Quran recitation, duas and dhikr play in the speaker's own Arabic voice, cut from the original. Off: recitation is dubbed into each selected target language. The same setting as on the Translate step; takes effect when you run the Dub step."><input type="checkbox" data-c="keep_dhikr" ${c.keep_dhikr !== false ? "checked" : ""}>Recitation in the speaker's own voice</label>
+      <label class="ck" title="On: Quran recitation, duas and dhikr play in the speaker's own Arabic voice, cut from the original. Off: recitation is dubbed into each selected target language. The subtitles show the meaning either way."><input type="checkbox" data-c="keep_dhikr" ${c.keep_dhikr !== false ? "checked" : ""}>Recitation in the speaker's own voice</label>
       <div class="faint" style="font-size:11.5px">Untick to dub everything into the selected target languages.</div></div>
       <div class="rp-sec"><h4>Fitting the timing</h4>
       <div class="rp-row"><label title="A line too long for its time is voiced again with the engine speaking faster, up to this much">Natural speed-up<input type="number" min="1" max="1.6" step="0.05" data-c="max_natural_speed" value="${c.max_natural_speed ?? 1.3}"></label>
         <label title="What is still too long is sped up on the track (pitch kept), up to this much">Max speed-up<input type="number" min="1" max="1.5" step="0.05" data-c="max_speedup" value="${c.max_speedup}"></label></div>
       <div class="rp-row"><label class="ck" title="Cut pauses inside each dubbed line to no longer than the speaker's own"><input type="checkbox" data-c="squeeze_pauses" ${c.squeeze_pauses ? "checked" : ""}>Shorten long pauses</label>
         <label class="ck" title="Voice a too-long line again, faster (up to Natural speed-up)"><input type="checkbox" data-c="fast_retake" ${c.fast_retake ? "checked" : ""}>Faster re-take</label></div>
-      <div class="rp-row"><label class="ck"><input type="checkbox" data-c="video_flex" ${c.video_flex ? "checked" : ""}>Stretch video to fit</label><label>Maximum stretch<input type="number" min="1" max="3" step="0.05" data-c="max_video_stretch" value="${c.max_video_stretch ?? 1.5}"></label></div>
-      <div class="rp-row"><label class="ck"><input type="checkbox" data-c="video_shrink" ${c.video_shrink ? "checked" : ""}>Shorten video to fit</label><label>Maximum speed-up<input type="number" min="1" max="2" step="0.05" data-c="max_video_shrink" value="${c.max_video_shrink ?? 1.2}"></label></div></div>
+      <label class="ck" title="Each take is checked before it's used: right language, no words left out, no whine or whisper, sounds like the speaker. A take that fails is voiced again (up to 3 times). Off: the first take is used as it comes (faster, cheaper on paid voices, but nothing catches a bad take)."><input type="checkbox" data-c="check_takes" ${c.check_takes !== false ? "checked" : ""}>Check each take</label>
+      <div class="rp-row"><label class="ck" title="On: the video slows down around the English, so lines keep their natural length. Off: when a run translates, a line too long or too short for the speaker's time is rewritten by the translator and voiced again. Re-voice never rewrites text."><input type="checkbox" data-c="video_flex" ${c.video_flex ? "checked" : ""}>Stretch video to fit</label><label>Maximum stretch<input type="number" min="1" max="3" step="0.05" data-c="max_video_stretch" value="${c.max_video_stretch ?? 1.5}"></label></div>
+</div>
       <div class="rp-sec"><h4>Audio</h4>
       <label>Original audio under the dub <output>${c.original_audio_db} dB</output><input type="range" min="-60" max="0" data-c="original_audio_db" value="${c.original_audio_db}"></label>
       <div class="rp-row"><label class="ck" title="Music and room sound go back under the dub"><input type="checkbox" data-c="keep_background" ${c.keep_background !== false ? "checked" : ""}>Put the background back</label>
@@ -802,7 +833,10 @@ async function renderRunPanel() {
     : state.tab === "language" ? `<div class="rp-go">${runBtn("translate", `Create ${LANG(j).tgt} video`, "Translate, voice and render this language", true, "voice")}
       ${runBtn("translate", `Translate to ${LANG(j).tgt}`, "Stop at the translation so you can review it")}</div>`
     : `<div class="rp-go">${runBtn(step, actionNames[step], step === "voice" ? "Voices, mix and the finished video" : "Then stop so you can check it", true)}
-      ${step !== "voice" && j.units.length ? runBtn(step, "Continue to finished video", "Complete this stage and create the dubbed video", false, "voice") : ""}</div>`;
+      ${step !== "voice" && j.units.length ? (j.steps || {})[step]
+        // this stage has run and been reviewed: keep its text (and the edits made to it) and go on from the next stage
+        ? runBtn(STEP_KEYS[STEP_KEYS.indexOf(step) + 1], "Continue to finished video", "Keep this stage as it is, with your edits, and create the dubbed video", false, "voice")
+        : runBtn(step, "Continue to finished video", "Complete this stage and create the dubbed video", false, "voice") : ""}</div>`;
   const settings = ["transcribe", "proofread", "translate", "voice", "output"].map(k => `<section class="general-settings-group"><h3>${({ transcribe: "Source audio", proofread: "Proofreading", translate: "Translation", voice: "Voice & timing", output: "Finished video" })[k]}</h3>${sections[k]}</section>`).join("");
   el.innerHTML = `<div class="rp-head"><h3>General settings</h3><p class="muted">One project preset for every selected language. Changes save automatically.</p></div>
     <div class="rp-sec preset-picker"><label>Apply a preset<select id="projectPreset" ${running ? "disabled" : ""}><option value="">Current project choices</option>${(state.runPresets || []).map(p => opt(p.id, p.label, "")).join("")}</select></label></div>
@@ -916,7 +950,7 @@ function runCardHtml(r, j) {
       <span class="sp"></span><button class="btn sm ghost rc-star" title="Mark as a favourite">${r.star ? "★" : "☆"}</button></div>
     <div class="rc-cfg"><span>🎙 ${esc(c.whisper_model)}${c.asr_second_pass ? " ×2" : ""}</span><span>🌐 ${esc(c.llm_model)}</span>
       <span>🗣 ${esc(v)}</span><span>🔈 ${c.original_audio_db} dB</span></div>
-    <div class="rc-meta faint">${ago(r.created)}${r.lines ? ` · ${r.lines} lines` : ""}${r.note ? ` · ${esc(r.note)}` : ""}</div>
+    <div class="rc-meta faint">${ago(r.created)}${r.lines ? ` · ${r.lines} lines` : ""}${r.timings?.total_s ? ` · took ${dur(r.timings.total_s)}` : ""}${r.note ? ` · ${esc(r.note)}` : ""}</div>
     <div class="rc-act">${vid ? `<button class="btn sm rc-play">▶ Play</button>` : ""}
       ${r.id === j.active_run ? `<span class="chip ok">in use</span>` : r.status === "done" ? `<button class="btn sm rc-use" title="Switch the review and output to this run">Use this run</button>` : ""}
       <button class="btn sm ghost rc-load" title="Copy this run's settings into the panel above">Load settings</button>
@@ -942,7 +976,7 @@ function compareRuns([a, b]) {
 
 // ------------------------------------------------------------------ steps (1 transcribe · 2 proofread · 3 translate · 4 dub)
 const STEP_NAMES = { transcribe: "Transcribe", proofread: "Proofread", translate: "Translate", voice: "Dub" };
-const shortModel = m => String(m || "").replace(/^(cohere|nemo|seamless|audar|voxtral):.*$/, (x, k) => ({ cohere: "Cohere", nemo: "EgypTalk", seamless: "Seamless", audar: "Audar", voxtral: "Voxtral" })[k]).split("/").pop();
+const shortModel = m => String(m || "").startsWith("captions:") ? asrName(m) : String(m || "").replace(/^(cohere|nemo|seamless|audar|voxtral):.*$/, (x, k) => ({ cohere: "Cohere", nemo: "EgypTalk", seamless: "Seamless", audar: "Audar", voxtral: "Voxtral" })[k]).split("/").pop();
 function stepInfo(j) {
   const s = j.steps || {};
   // jobs from before the steps existed: infer what was done
@@ -1133,6 +1167,7 @@ function asrChoices() {
 function asrName(id) {
   const names = { cohere: "Cohere", nemo: "EgypTalk", seamless: "Seamless", audar: "Audar", voxtral: "Voxtral" };
   if (!id) return "first transcript";
+  if (id.startsWith("captions:")) return id === "captions:creator" ? "Creator's captions" : "Auto-generated captions";
   return id.includes(":") ? names[id.split(":")[0]] || id.split("/").pop() : id.startsWith("first") ? id : "Whisper " + id;
 }
 function lineHtml(u, speakers) {
@@ -1462,7 +1497,7 @@ function bindDeenDubPublisher(j, vid) {
 }
 const outputControls = {
   burn_subtitles: "o_burn", subtitle_languages: "o_langs", subtitle_style: "o_style", caption_scale: "o_capsize",
-  deendub_logo: "o_logo", original_audio_db: "o_bg", fill_gaps: "o_fillgaps", keep_background: "o_keepbg", background_db: "o_bgl"
+  deendub_logo: "o_logo", original_audio_db: "o_bg", fill_gaps: "o_fillgaps", keep_background: "o_keepbg", background_db: "o_bgl", bed_nasheed: "o_bed", bed_db: "o_beddb", end_card: "o_endcard", pop_filter: "o_popfilter", enhance_voice: "o_enhance"
 };
 function syncOutputControls(config) {
   for (const [key, id] of Object.entries(outputControls)) {
@@ -1475,6 +1510,15 @@ function syncOutputControls(config) {
   if ($("#o_bglv")) $("#o_bglv").textContent = `${config.background_db ?? 0} dB`;
   $("#o_langs")?.onchange?.();
 }
+const dur = s => s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.round(s % 3600 / 60)}m` : s >= 60 ? `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s` : `${Math.round(s)}s`;
+// How long each step of a run took (saved on the run when it finishes; runs from before have none)
+function timingsHtml(r) {
+  const t = r?.timings;
+  if (!t?.steps?.length) return "";
+  return `<details class="card panel timings" open><summary><b>How long it took</b> <span class="faint">· ${dur(t.total_s)} in all · run #${r.id}</span></summary>
+    <table>${t.steps.map(x => `<tr><td>${esc(x.label)}</td><td class="num">${dur(x.seconds)}</td></tr>`).join("")}
+    <tr class="total"><td>Total</td><td class="num">${dur(t.total_s)}</td></tr></table></details>`;
+}
 function renderOutput() {
   const j = state.job, s = state.settings || {};
   const draft = shareDrafts.get(shareKey(j));
@@ -1483,11 +1527,14 @@ function renderOutput() {
   const pc = runCfg();       // the same settings as the Experiment panel: one place, not two
   const running = j.task && ["running", "queued"].includes(j.task.state);
   $("#tabBody").innerHTML = `<section class="output-language-switch"><div><span class="eyebrow">Play a finished version</span><h3>Output language</h3></div>${outputLanguagePickerHtml(j, running)}</section><div class="outgrid">
-    <div>${vid ? `<video id="outVid" src="${esc(vid.url)}?v=${Date.now()}" controls playsinline></video>
-        <div style="display:flex;gap:8px;margin-top:10px"><button class="btn sm" id="cmpOrig">Compare with original</button></div>`
+    <div>${j.short_of ? shortOfHtml(j) : ""}${vid ? `<video id="outVid" src="${esc(vid.url)}?v=${Date.now()}" controls playsinline></video>
+        <div style="display:flex;gap:8px;margin-top:10px"><button class="btn sm" id="cmpOrig">Compare with original</button></div>
+        ${timingsHtml((j.runs || []).find(r => r.id === j.active_run))}
+        ${j.short_of ? "" : shortMakerHtml(j)}`
       : `<div class="card panel"><h3>No finished video yet</h3><p class="muted">Open Review, then Dub to create the video.</p></div>`}</div>
     <div class="output-sidebar">
       ${vid || shareCaption(j) ? `<div class="card panel publish-panel"><span class="eyebrow">${LANG(j).tgt} output</span><h3>Ready to share</h3><div class="form">
+        ${vid?.full_path ? `<div class="field"><label>Video file</label><input type="text" id="o_path" value="${esc(vid.full_path)}" readonly spellcheck="false" onfocus="this.select()"><div class="file-actions"><button class="btn sm" data-copy="o_path">Copy path</button><button class="btn sm" id="o_reveal">Open folder</button></div></div>` : ""}
         <div class="field"><label>Title · ${LANG(j).tgt}</label><div style="display:flex;gap:8px">
           <input type="text" id="o_title" maxlength="140" dir="auto" value="${esc(j.share?.title || "")}" placeholder="${j.share ? "" : "Writing a title…"}">
           <button class="btn primary sm" data-copy="o_title">Copy</button></div></div>
@@ -1507,9 +1554,6 @@ function renderOutput() {
           <progress id="o_publishprogress" max="1" value="0" aria-label="Publishing progress" hidden></progress>
           <p class="hint" id="o_publishstatus" role="status" aria-live="polite">Publish the finished video, title and description to your public library.</p>
         </section>` : ""}</div></div>` : ""}
-      ${j.outputs.length ? `<details class="card studio-disclosure"><summary>Downloads &amp; file location<span>Video, subtitles and local files</span></summary><div class="disclosure-body files">${j.outputs.map(o => `<a class="file" href="${esc(o.url)}" download>
-        <span>${o.name.endsWith(".mp4") ? "🎬" : "📝"}</span><span style="flex:1">${esc(o.name)}</span><span class="faint">download</span></a>`).join("")}
-        ${vid?.full_path ? `<div class="field"><label>Video file</label><input type="text" id="o_path" value="${esc(vid.full_path)}" readonly spellcheck="false" onfocus="this.select()"><div class="file-actions"><button class="btn sm" data-copy="o_path">Copy path</button><button class="btn sm" id="o_reveal">Open folder</button></div></div>` : ""}</div></details>` : ""}
       <details class="card studio-disclosure" id="outputOptions"><summary>Video appearance &amp; audio<span>Subtitles, logo, timing and mix</span></summary><div class="disclosure-body"><div class="form">
         <label class="check"><input type="checkbox" id="o_burn" ${pc.burn_subtitles ? "checked" : ""}><div><b>Burn subtitles into the video</b><span>Off: subtitles are separate tracks viewers can switch on.</span></div></label>
         <div class="field"><label>Subtitle style</label><select id="o_style">
@@ -1525,6 +1569,15 @@ function renderOutput() {
         <label class="check"><input type="checkbox" id="o_keepbg" ${pc.keep_background !== false ? "checked" : ""}><div><b>Put the background back</b><span>Music and room sound separated from the voice, under the dub at their own level.</span></div></label>
         <div class="field"><label>Background level</label><div class="range"><input type="range" id="o_bgl" min="-30" max="6" step="1" value="${pc.background_db ?? 0}"><output id="o_bglv">${pc.background_db ?? 0} dB</output></div>
           <div class="hint">0 is as loud as in the original.</div></div>
+        <div class="field"><label>Background nasheed</label><div style="display:flex;gap:8px;align-items:center"><select id="o_bed" style="flex:1"><option value="">None</option>
+          ${(state.runOpts?.nasheeds || []).map(n => `<option value="${esc(n)}" ${pc.bed_nasheed === n ? "selected" : ""}>${esc(n.replace(/\.[^.]+$/, "").replace(/[-_]+/g, " "))}</option>`).join("")}</select>
+          <button type="button" class="btn sm ghost" id="o_bedplay" title="Listen to the chosen nasheed">▶ Play</button></div>
+          <audio id="o_bedaudio" preload="none"></audio>
+          <div class="range"><input type="range" id="o_beddb" min="-45" max="0" step="1" value="${pc.bed_db ?? -14}"><output id="o_beddbv">${pc.bed_db ?? -14} dB</output></div>
+          <div class="hint">Looped under the whole dub, fading in and out. The level is how far below the voice it sits: -14 dB is a soft bed for a wordless track, -8 dB clearly present, 0 dB as loud as the voice; a nasheed with sung words needs -25 to -40 dB to stay behind the dub. Re-render to hear it.</div></div>
+        <label class="check"><input type="checkbox" id="o_enhance" ${pc.enhance_voice !== false ? "checked" : ""}><div><b>Clean the dubbed voice</b><span>Removes the echo, hiss and clicks the cloned voice copies from the original recording (Resemble Enhance, about 1-2 s per line the first time). Re-render to hear it.</span></div></label>
+        <label class="check"><input type="checkbox" id="o_popfilter" ${pc.pop_filter ? "checked" : ""}><div><b>Pop filter on the dubbed voice</b><span>Softens the low "p" and "b" thumps and rumble, like a pop screen on the mic. Only the bursts are turned down; the voice keeps its body. Re-render to hear it.</span></div></label>
+        <label class="check"><input type="checkbox" id="o_endcard" ${pc.end_card ? "checked" : ""}><div><b>deendub end card</b><span>10 s after the dub: Like, Follow, Repost and "the one who guides to good is like the one who does it" in eight languages. Vertical or 16:9 to match the video.</span></div></label>
         <label class="check"><input type="checkbox" id="o_cover" ${j.cover ? "checked" : ""}><div><b>Cover captions already burned into this video</b>
           <span>Paints the subtitle area black, hiding the original captions under it.</span></div></label>
       </div><h3 class="subsection-title">Subtitle position</h3><div class="form">
@@ -1539,7 +1592,8 @@ function renderOutput() {
           <button class="btn primary" id="o_render" ${vid ? "" : "disabled"}>Apply and re-render</button></div>
         <div class="hint">Re-render keeps the voices and only redoes subtitles, the caption cover and the mix (about 10 s).</div>
       </div></div></details>
-    </div></div>`;
+    </div></div>${vid ? `<section class="card tl-card" id="timeline"></section>` : ""}`;
+  if (vid) mountTimeline(j); else tlClose();
   bindAddedLanguages(j);
   $$("[data-copy]").forEach(b => b.onclick = async () => {
     const box = $("#" + b.dataset.copy); if (!box.value.trim()) return;
@@ -1570,6 +1624,28 @@ function renderOutput() {
   if ($("#o_rewrite")) { $("#o_rewrite").onclick = writeShare; if (!j.share && vid) writeShare(); }
   $("#o_bg").oninput = e => $("#o_bgv").textContent = e.target.value + " dB";
   $("#o_bgl").oninput = e => $("#o_bglv").textContent = e.target.value + " dB";
+  if ($("#o_beddb")) $("#o_beddb").addEventListener("input", e => { $("#o_beddbv").textContent = e.target.value + " dB"; });
+  // preview the chosen nasheed; picking another one while it plays switches to it
+  const bedAudio = $("#o_bedaudio"), bedPlay = $("#o_bedplay");
+  if (bedAudio && bedPlay) {
+    const label = () => { bedPlay.textContent = bedAudio.paused ? "▶ Play" : "■ Stop"; };
+    const start = () => {
+      const n = $("#o_bed").value;
+      if (!n) { bedAudio.pause(); return label(); }
+      bedAudio.src = "/api/nasheeds/" + encodeURIComponent(n); bedAudio.play();
+    };
+    bedPlay.onclick = () => bedAudio.paused ? start() : bedAudio.pause();
+    $("#o_bed").addEventListener("change", () => { if (!bedAudio.paused) start(); });
+    ["play", "pause", "ended"].forEach(ev => bedAudio.addEventListener(ev, label));
+  }
+  // the Output tab can be drawn before the options list has loaded: fill the nasheed choices once it has
+  loadRunOptions().then(o => {
+    const sel = $("#o_bed"); if (!sel || !o) return;
+    const cur = runCfg().bed_nasheed || "";
+    sel.innerHTML = `<option value="">None</option>` + (o.nasheeds || []).map(n =>
+      `<option value="${esc(n)}" ${cur === n ? "selected" : ""}>${esc(n.replace(/\.[^.]+$/, "").replace(/[-_]+/g, " "))}</option>`).join("");
+  });
+  if (vid && !j.short_of) wireShortMaker(j);
   const cmp = $("#cmpOrig"); if (cmp) cmp.onclick = () => {
     const v = $("#outVid"); const showing = v.dataset.orig === "1";
     const t = v.currentTime; v.src = showing ? vid.url : j.source; v.dataset.orig = showing ? "" : "1";
@@ -1577,7 +1653,10 @@ function renderOutput() {
   };
   // ---- subtitle position: sliders with a live box on the original video
   const capVid = $("#capVid"), capBox = $("#capBox"), sliders = $$(".o_box");
-  const defFrac = () => (state.settings?.caption_frac || [0.0033, 0.8593, 0.9918, 0.1389]);
+  const defFrac = () => {      // centred across the frame, as render.default_box does
+    const f = state.settings?.caption_frac || [0.0033, 0.8593, 0.9918, 0.1389], w = Math.min(f[2], 1);
+    return [(1 - w) / 2, f[1], w, f[3]];
+  };
   const capDims = () => [capVid.videoWidth || 0, capVid.videoHeight || 0];
   const setBox = b => sliders.forEach((sl, i) => { sl.value = Math.round(b[i]); });
   const placeCap = () => {
@@ -1613,7 +1692,7 @@ function renderOutput() {
   for (const [key, id] of Object.entries(outputControls)) {
     const input = $("#" + id); if (!input) continue;
     input.addEventListener(input.type === "range" ? "input" : "change", () => {
-      pc[key] = input.type === "checkbox" ? input.checked : key === "caption_scale" ? +input.value / 100 : ["original_audio_db", "background_db"].includes(key) ? +input.value : input.value;
+      pc[key] = input.type === "checkbox" ? input.checked : key === "caption_scale" ? +input.value / 100 : ["original_audio_db", "background_db", "bed_db"].includes(key) ? +input.value : input.value;
       for (const mirror of $$(`[data-c="${key}"]`, $("#runpanel"))) { if (mirror.type === "checkbox") mirror.checked = pc[key]; else mirror.value = pc[key]; }
       savePanel();
     });
@@ -1634,7 +1713,7 @@ function renderOutput() {
     Object.assign(pc, { burn_subtitles: $("#o_burn").checked, subtitle_languages: $("#o_langs").value,
       original_audio_db: +$("#o_bg").value, keep_background: $("#o_keepbg").checked, background_db: +$("#o_bgl").value,
       subtitle_style: $("#o_style").value, deendub_logo: $("#o_logo").checked, caption_scale: +$("#o_capsize").value / 100,
-      fill_gaps: $("#o_fillgaps").checked });
+      fill_gaps: $("#o_fillgaps").checked, bed_nasheed: $("#o_bed").value, bed_db: +$("#o_beddb").value, end_card: $("#o_endcard").checked, pop_filter: $("#o_popfilter").checked, enhance_voice: $("#o_enhance").checked });
     savePanel();
     await act(() => api(`/api/jobs/${enc(j.id)}`, { method: "PATCH", json: { cover: $("#o_cover").checked, caption_box: $$(".o_box").map(i => +i.value), remember: true } }));
     await startRun("render");
@@ -1656,6 +1735,10 @@ async function openSettings(tab) {
 function closeSettings() { $("#drawerRoot").innerHTML = ""; }
 
 function fCheck(k, title, hint) { return `<label class="check"><input type="checkbox" data-s="${k}" ${state.draft[k] ? "checked" : ""}><div><b>${title}</b>${hint ? `<span>${hint}</span>` : ""}</div></label>`; }
+function fSelect(k, title, opts, hint) {
+  const cur = state.draft[k] ?? "";
+  return `<div class="field"><label>${title}</label><select data-s="${k}">${opts.map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
+}
 function fText(k, title, hint, type = "text") { return `<div class="field"><label>${title}</label><input type="${type}" data-s="${k}" value="${esc(state.draft[k])}">${hint ? `<div class="hint">${hint}</div>` : ""}</div>`; }
 function fRange(k, title, min, max, step, unit = "", hint = "") {
   return `<div class="field"><label>${title}</label><div class="range"><input type="range" data-s="${k}" min="${min}" max="${max}" step="${step}" value="${state.draft[k]}"><output>${state.draft[k]}${unit}</output></div>${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
@@ -1682,6 +1765,8 @@ function drawerBody() {
       ${fText("llm_api_key", "API key", "Leave blank for local servers.", "password")}
       ${fText("google_api_key", "Google API key (Gemini)", "Optional. Adds Gemini models to the translation model lists; get a key at aistudio.google.com. Blank uses the GEMINI_API_KEY environment variable if set.", "password")}
       ${fText("anthropic_api_key", "Anthropic API key (Claude)", "Optional. Adds Claude Sonnet 5.5, Opus 5.5 and Haiku 5.5 to the translation and proofread model lists; get a key at console.anthropic.com. Blank uses the ANTHROPIC_API_KEY environment variable if set.", "password")}
+      ${fText("fish_api_key", "Fish Audio API key", "Optional. Adds Fish Audio (paid, runs on Fish's servers) as a voice engine and a speech recogniser; get a key at fish.audio. Blank uses FISH_API_KEY or fish_audio= in the app's .env file.", "password")}
+      ${fSelect("fish_model", "Fish Audio voice model", [["drama-3", "drama-3 · directed delivery ($50 / M characters)"], ["s2.1-pro", "s2.1-pro · plainer delivery ($15 / M characters)"]], "Used when a speaker's voice engine is Fish Audio.")}
       ${fCheck("free_vram_between_stages", "Free GPU memory between stages", "Off (recommended on 16 GB): the recogniser and Higgs stay loaded between steps and videos, and a local translator still frees the GPU before it runs. On: everything unloads after each step (for 12 GB cards).")}
       <div><button class="btn sm" id="testSvc">Test connection</button> <span id="svcOut" class="muted"></span></div></div>`;
     case "transcription": return `<h4>Transcription</h4><p class="sub">How the Arabic is heard and split into lines.</p><div class="form">
@@ -1829,3 +1914,4 @@ window.addEventListener("beforeunload", () => { if (Object.keys(state.dirty).len
   setInterval(loadHealth, 15000);
   setInterval(() => { if (state.jobs.some(j => j.task && ["running", "queued"].includes(j.task.state))) loadJobs(); }, 3000);
 })();
+

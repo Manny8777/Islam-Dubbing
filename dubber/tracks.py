@@ -10,11 +10,13 @@ from .languages import DIRECTIONS
 
 # What belongs to one language. panel_config and selected_languages are project
 # settings: never pack them into a track or restore them when opening a language.
-TRACK_KEYS = ("units", "outputs", "active_run", "translation_model", "flex_plan", "share", "stage")
+TRACK_KEYS = ("units", "outputs", "active_run", "translation_model", "flex_plan", "share", "stage", "lanes",
+              "timeline_meta")
 LANG_STEPS = ("translate", "voice")          # job.data["steps"] entries that belong to a language
 # per-line fields made by Translate and Dub; the rest (Arabic, timing, speaker, tone) is shared
 TRANSLATION_FIELDS = ("en", "en_alt", "say", "say_for", "ar_translated", "en_before_shorten", "en_auto", "tts",
-                      "place", "dub_end", "speedup", "keep_original", "warnings", "target_language", "source_language")
+                      "place", "dub_end", "speedup", "keep_original", "warnings", "target_language", "source_language",
+                      "clip", "place_raw", "dub_end_raw", "dub_deleted")
 
 
 def target(direction):

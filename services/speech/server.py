@@ -105,8 +105,25 @@ def get_kokoro(lang_code):
     return models["kokoro"][lang_code]
 
 
+DIAR_REPO = os.environ.get("DIAR_MODEL", "nvidia/Nemotron-3-Diarization")
+
+
+def get_diarizer():
+    """NVIDIA Nemotron 3 Diarization (~100M parameters, ~0.4 GB of VRAM; OpenMDW-1.1): who speaks when, up to 8
+    voices. Offline, the forward cuts a whole recording into chunks itself and keeps the voices apart with a speaker
+    cache, so any length works."""
+    if models.get("diar") is None:
+        from transformers import AutoModelForAudioFrameClassification, AutoProcessor
+        proc = AutoProcessor.from_pretrained(DIAR_REPO)
+        net = AutoModelForAudioFrameClassification.from_pretrained(
+            DIAR_REPO, device_map="cuda" if torch.cuda.is_available() else "cpu").eval()
+        models["diar"] = (proc, net)
+    return models["diar"]
+
+
 def unload_all():
     recognisers.unload()
+    models["diar"] = None
     models["whisper"] = None
     models["silma"] = None
     models["kokoro"] = {}
@@ -118,7 +135,7 @@ def unload_all():
 def idle_reaper():
     while True:
         time.sleep(30)
-        loaded = models["whisper"] or models["silma"] or models["kokoro"]
+        loaded = models["whisper"] or models["silma"] or models["kokoro"] or models.get("diar")
         if loaded and time.time() - last_used["t"] > IDLE_UNLOAD_S and lock.acquire(blocking=False):
             try:
                 unload_all()
@@ -275,6 +292,41 @@ async def vad(request: Request):
     finally:
         os.remove(path)
     return {"regions": [[round(a, 3), round(b, 3)] for a, b in regions], "duration": round(len(audio) / recognisers.SR, 3)}
+
+
+@app.post("/diarize")
+async def diarize(request: Request):
+    """Who speaks when (Nemotron 3 Diarization). Field: file. Returns {"hop": seconds between frames, "probs":
+    [[activity 0-1 of each voice found, in order of first appearance] per frame], "segments": [[start, end, voice]]}."""
+    check_token(request)
+    args = await read_args(request)
+    data = await audio_bytes(args, "file", "audio")
+    if not data:
+        raise HTTPException(400, "missing 'file'")
+    path = to_tempfile(data)
+    try:
+        audio = recognisers.load_audio(path)
+    finally:
+        os.remove(path)
+    t0 = time.time()
+    with lock:
+        last_used["t"] = time.time()
+        proc, net = get_diarizer()
+        rate = proc.feature_extractor.sampling_rate
+        batch = proc(audio, sampling_rate=rate).to(net.device, dtype=net.dtype)
+        with torch.inference_mode():
+            logits = net(**batch).logits
+        spans = proc.extract_speaker_dict(logits, batch.attention_mask)[0]
+        probs = logits[0].float()
+        probs = (probs if float(probs.min()) >= 0 and float(probs.max()) <= 1 else probs.sigmoid()).cpu().numpy()
+    voices = sorted({int(s["Speaker"]) for s in spans})
+    step = 4                                     # 10 ms frames, sent every 40 ms
+    frame_s = len(audio) / recognisers.SR / max(1, probs.shape[0])
+    return {"hop": round(frame_s * step, 5), "voices": voices,
+            "probs": [[round(float(x), 3) for x in row[voices]] for row in probs[::step]],
+            "segments": [[round(float(s["Start"]), 3), round(float(s["End"]), 3), voices.index(int(s["Speaker"]))]
+                         for s in spans],
+            "processing_seconds": round(time.time() - t0, 2)}
 
 
 LANG_MODEL = os.environ.get("LANG_MODEL", "base")

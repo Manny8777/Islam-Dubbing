@@ -28,7 +28,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFil
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from dubber import checks, deendub, engines, pipeline, render, runs, system, tracks
+from dubber import checks, deendub, engines, pipeline, render, runs, shorts, system, timeline, tracks
 from dubber.backends import ChatLLM, SpeechWorker
 from dubber.config import ROOT, VOICE_ENGINES, WORKSPACE, Settings
 from dubber.pipeline import Job
@@ -101,6 +101,19 @@ class Task:
         return {"id": self.id, "job": self.job_id, "kind": self.kind, "state": self.state, "stages": self.stages,
                 "log": self.log[-200:], "error": self.error, "created": self.created, "started": self.started,
                 "ended": self.ended, "now": time.time()}
+
+
+def step_times(t, prefix=None):
+    """How long each step of a run took, from the task's stages (as the progress card shows them), for the run's
+    record: {"steps": [{"label", "seconds"}], "total_s"}. prefix: one language's stages ("ar-en:") plus the shared
+    ones (no prefix) in a language batch; None = every stage."""
+    now, steps = time.time(), []
+    for st in t.stages:
+        own = ":" not in st["key"] or prefix is None or st["key"].startswith(prefix)
+        if own and st.get("started"):
+            secs = (st.get("ended") or now) - st["started"]
+            steps.append({"label": st["label"], "seconds": round(max(0.0, secs), 1)})
+    return {"steps": steps, "total_s": round(sum(x["seconds"] for x in steps), 1)}
 
 
 tasks: dict = {}                       # job_id -> latest Task
@@ -208,6 +221,12 @@ def job_full(job: Job):
         "active_run": job.data.get("active_run"), "panel_config": job.data.get("panel_config"),
         "steps": job.data.get("steps") or {}, "asr_model": job.data.get("asr_model"), "share": job.data.get("share"),
         "publish_languages": deendub.publish_languages(job.dir, job.data, WORKSPACE),
+        "short_of": job.data.get("short_of"),
+        "caption_tracks": ({k: bool(pipeline.caption_file(job, k)) for k in pipeline.CAPTION_KINDS}
+                           if "caption_tracks" in job.data else None),
+        "transcript_source": job.data.get("transcript_source") or "model",
+        "shorts": [dict(x, name=Job(WORKSPACE / x["id"]).data.get("original_name"))
+                   for x in job.data.get("shorts") or [] if (WORKSPACE / x["id"] / "job.json").exists()],
         "runs": [dict(r, outputs=[{"url": f"/files/{job.dir.name}/{p}", "name": pathlib.PurePosixPath(p).name} for p in r.get("outputs", [])])
                  for r in reversed(job.data.get("runs", []))],
         "outputs": [{"path": p, "url": f"/files/{job.dir.name}/{p.replace(chr(92), '/')}", "name": pathlib.PureWindowsPath(p).name,
@@ -440,7 +459,7 @@ def start_prepare(job_id, download_url=None):
         pipeline.prepare(job, Settings.load(), checks.load_glossary(), t.say, t.on_stage)
         job = get_job(job_id)
         set_stage(job, "review")
-    stages = ([("download", "Download video")] if download_url else []) + pipeline.prepare_stages(s)
+    stages = ([("download", "Download video")] if download_url else []) + pipeline.prepare_stages(s, get_job(job_id))
     return enqueue(job_id, "prepare", stages, run)
 
 
@@ -472,9 +491,16 @@ def _download(job_id, url, t: Task):
     t.say(f"Downloading {url}")
     # YouTube needs a JavaScript runtime; yt-dlp only looks for deno by default, so offer node when that's what exists.
     js = ["--js-runtimes", "node"] if shutil.which("node") and not shutil.which("deno") else []
-    cmd = ytdlp_cmd() + js + [
+    # Only part of the video: yt-dlp fetches just that stretch; the cut is re-encoded so it starts on the exact second.
+    clip = job.data.get("clip")
+    part = ["--download-sections", f"*{clip[0]}-{clip[1]}", "--force-keyframes-at-cuts"] if clip else []
+    cmd = ytdlp_cmd() + js + part + [
         "--no-playlist", "--newline", "--progress", "--no-simulate",
-        "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", "--merge-output-format", "mp4",
+        # The best the page has: highest resolution, then frame rate, in SDR (HDR comes out washed-out in the dub).
+        # No height cap: on a vertical Short "height<=1080" picked the 608x1080 copy over the 1080x1920 one.
+        # Audio: the speaker's original track. YouTube adds AI-dubbed tracks (English "dubbed-auto") and on some
+        # formats one of those is the default.
+        "-f", "bv*+ba[format_note*=original]/bv*+ba/b", "-S", "res,fps,hdr:SDR", "--merge-output-format", "mp4",
         "-o", str(job.dir / "source.%(ext)s"),
         "--print", "before_dl:TITLE %(title)s", "--print", "after_move:FILE %(filepath)s", url]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
@@ -495,7 +521,7 @@ def _download(job_id, url, t: Task):
         raise RuntimeError("Download failed: " + " | ".join(tail[-3:]))
     job = get_job(job_id)
     job.data["source"] = pathlib.Path(path).name
-    job.data["original_name"] = (title or url)[:120]
+    job.data["original_name"] = (title or url)[:120] + (f" ({clock(clip[0])}–{clock(clip[1])})" if clip else "")
     job.data["source_url"] = url
     box = initial_caption_box(job)
     job.save()
@@ -509,17 +535,44 @@ def video_key(url):
     return f"youtube:{m.group(1)}" if m else (url or "").strip().rstrip("/")
 
 
-def job_for_url(url):
-    """An existing job for this video, or None."""
+def job_for_url(url, clip=None):
+    """An existing job for this video (the same part of it, when only a part was added), or None."""
     key = video_key(url)
     for f in WORKSPACE.glob("*/job.json"):
         try:
             d = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if d.get("source_url") and video_key(d["source_url"]) == key:
+        if d.get("source_url") and video_key(d["source_url"]) == key and d.get("clip") == clip:
             return f.parent.name
     return None
+
+
+def parse_clock(v):
+    """'32:10', '1:02:03' or '95' -> seconds."""
+    parts = str(v).strip().split(":")
+    if not 1 <= len(parts) <= 3 or not all(re.fullmatch(r"\d+(\.\d+)?", p) for p in parts):
+        raise ValueError(v)
+    return sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts)))
+
+
+def clock(sec):
+    sec = int(round(sec))
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def parse_part(text):
+    """'32:10-38:55' -> [1930, 2335]; empty -> None."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    try:
+        a, b = (parse_clock(x) for x in re.split(r"\s*[-–—]\s*|\s+to\s+", text, maxsplit=1))
+    except ValueError:
+        raise HTTPException(400, "Write the part as start-end, for example 32:10-38:55")
+    if b <= a:
+        raise HTTPException(400, "The part has to end after it starts.")
+    return [a, b]
 
 
 @app.post("/api/jobs/url")
@@ -528,7 +581,8 @@ def create_job_from_url(body: dict = Body(...)):
     url = str(body.get("url", "")).strip()
     if not re.match(r"https?://\S+$", url):
         raise HTTPException(400, "Paste a full link starting with http:// or https://")
-    existing = None if body.get("force") else job_for_url(url)
+    clip = parse_part(body.get("part"))
+    existing = None if body.get("force") else job_for_url(url, clip)
     if existing:
         raise HTTPException(409, {"message": "This video is already in the app. Choose its languages there.", "job": existing})
     host = re.sub(r"^https?://(www\.|m\.|mobile\.)?", "", url).split("/")[0]
@@ -542,6 +596,8 @@ def create_job_from_url(body: dict = Body(...)):
     job = Job(folder)
     job.data = {"source": None, "original_name": url, "source_url": url, "created": stamp, "stage": "queued", "units": [],
                 "direction": body.get("direction") if body.get("direction") in pipeline.DIRECTIONS else "ar-en"}
+    if clip:
+        job.data["clip"] = clip
     job.save()
     start_new_job(job.dir.name, download_url=url)
     return job_summary(job)
@@ -555,6 +611,17 @@ def rerun_prepare(job_id: str):
         raise HTTPException(409, "This job is already running.")
     url = job.data.get("source_url") if not job.data.get("source") else None   # link that never finished downloading
     return start_prepare(job_id, download_url=url).view()
+
+
+@app.post("/api/jobs/{job_id}/captions")
+def detect_captions(job_id: str):
+    """Look for the video's own captions again (creator / automatic), e.g. for a video added before this existed."""
+    job = get_job(job_id)
+    if not job.data.get("source_url"):
+        raise HTTPException(400, "Only videos added from a link have captions to fetch.")
+    job.data.pop("caption_tracks", None)
+    pipeline.fetch_captions(job, lambda *a: None)
+    return job_full(get_job(job_id))
 
 
 @app.get("/api/jobs/{job_id}")
@@ -592,6 +659,10 @@ def patch_job(job_id: str, data: dict = Body(...)):
         job.data["cover"] = bool(data["cover"])
     if "caption_box" in data:
         job.data["caption_box"] = [int(v) for v in data["caption_box"]] if data["caption_box"] else None
+    if "transcript_source" in data:
+        if data["transcript_source"] not in ("model", *pipeline.CAPTION_KINDS):
+            raise HTTPException(400, "Unknown transcript source.")
+        job.data["transcript_source"] = data["transcript_source"]
     if "name" in data:
         job.data["original_name"] = str(data["name"])[:120]
     job.save()
@@ -731,6 +802,46 @@ def deendub_publish(job_id: str, request: Request, body: dict = Body(...)):
         raise HTTPException(exc.status, str(exc))
 
 
+@app.get("/api/jobs/{job_id}/strip")
+def short_strip(job_id: str):
+    """Thumbnails and waveform of the finished video for the short studio's timeline (made once per render)."""
+    job = get_job(job_id)
+    try:
+        meta = shorts.strip(job)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {**{k: v for k, v in meta.items() if k != "key"}, "video": f"/files/{job_id}/{meta['video']}",
+            "sheets": [f"/files/{job_id}/{p}" for p in meta["sheets"]]}
+
+
+@app.post("/api/jobs/{job_id}/shorts")
+def make_short(job_id: str, body: dict = Body(...)):
+    """Cut a part of the finished video into a short of its own (Output tab, "Make a short"): framed, zoomed,
+    captioned for its shape, one project per short. Runs as this video's task."""
+    job = get_job(job_id)
+    t = tasks.get(job_id)
+    if t and t.state in ("queued", "running"):
+        raise HTTPException(409, "This video is running; wait for it to finish first.")
+    try:
+        a, b = float(body.get("start")), float(body.get("end"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Set the short's start and end.")
+    if not 1.0 <= b - a <= shorts.MAX_SHORT_S:
+        raise HTTPException(400, f"A short must be between 1 second and {int(shorts.MAX_SHORT_S // 60)} minutes long.")
+    if body.get("aspect") not in (None, "", *shorts.ASPECTS):
+        raise HTTPException(400, "Unknown shape.")
+    spec = {"start": a, "end": b, "aspect": body.get("aspect") or None, "keys": shorts.clean_keys(body.get("keys")),
+            "languages": [d for d in body.get("languages") or [] if d in tracks.languages(job)],
+            "end_card": bool(body.get("end_card"))}
+    langs = spec["languages"] or [pipeline.direction(job)]
+    stages = [("short:cut", "Cut and frame")] + [(f"short:{d}", f"{pipeline.DIRECTIONS[d][1]} short") for d in langs]
+
+    def run(task):
+        shorts.make_short(get_job(job_id), spec, task.say, task.on_stage)
+
+    return enqueue(job_id, "short", stages, run).view()
+
+
 @app.post("/api/jobs/{job_id}/detect-box")
 def detect_box(job_id: str):
     job = get_job(job_id)
@@ -755,6 +866,29 @@ def cancel(job_id: str):
 def read_task(job_id: str):
     t = tasks.get(job_id)
     return t.view() if t else {"state": "idle"}
+
+
+# ------------------------------------------------------------------ API: Output timeline
+@app.get("/api/jobs/{job_id}/timeline")
+def read_timeline(job_id: str):
+    job = get_job(job_id)
+    return timeline.payload(job, lambda p: f"/files/{job.dir.name}/{p.relative_to(job.dir).as_posix()}"
+                            + f"?v={int(p.stat().st_mtime)}")
+
+
+@app.put("/api/jobs/{job_id}/timeline")
+def save_timeline(job_id: str, body: dict = Body(...)):
+    """The timeline's edits (line mute / delete / trim / move / volume, lane mute / volume / cuts); the next render
+    applies them."""
+    job = get_job(job_id)
+    t = tasks.get(job_id)
+    if t and t.state in ("queued", "running") and t.kind != "download":
+        raise HTTPException(409, "Wait for this video's current task before editing the timeline.")
+    try:
+        timeline.save_edits(job, body)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, f"Bad timeline edit: {e}")
+    return {"saved": True}
 
 
 # ------------------------------------------------------------------ API: line edits
@@ -931,7 +1065,7 @@ def preview_voice(job_id: str, body: dict = Body(...)):
         raise HTTPException(400, "That line has no English yet.")
     s = runs.settings_with(job.data.get("panel_config"))      # preview with what the Experiment panel shows
     s = pipeline.for_direction(job, s)
-    v = s.voices.get(u["speaker"]) or next(iter(s.voices.values()))
+    v = next(iter(s.voices.values()))         # one voice setting serves every speaker
     with gpu:
         engines.ensure_speech(s)
         data = pipeline.Voicer(job, s).line(u, v=v)
@@ -1005,6 +1139,8 @@ def start_run(job_id, kind, overrides=None, download_url=None, through=None):
         s = pipeline.for_direction(job, shared, validate_voices="voice" in steps)
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
+    if "translate" not in steps:       # Re-voice keeps all text: no rewriting lines to fit the speaker's time
+        s.fit_lengths = False
     runs.set_project_config(job, runs.project_config_of(shared))
     runs.ensure_working_archive(job, shared)
     r = runs.new_run(job, kind if len(steps) <= 1 else "full" if steps == STEPS else f"{first}+", runs.project_config_of(shared))
@@ -1057,6 +1193,7 @@ def start_run(job_id, kind, overrides=None, download_url=None, through=None):
             j = get_job(job_id)
             rr = runs.get_run(j, rid)
             rr["status"], rr["finished"] = "done", runs._now()
+            rr["timings"] = step_times(t)
             runs.snapshot(j, rr)
             if pause:
                 rr["outputs"] = []      # text only so far; the video still on disk belongs to an earlier run
@@ -1070,7 +1207,7 @@ def start_run(job_id, kind, overrides=None, download_url=None, through=None):
             raise
 
     keep = {k for st in steps if st != "voice" for k in pipeline.STEP_STAGES[st]}
-    stages = [x for x in pipeline.prepare_stages(s) if x[0] in keep]
+    stages = [x for x in pipeline.prepare_stages(s, job) if x[0] in keep]
     if "voice" in steps:
         stages += pipeline.DUB_STAGES
     if kind == "render":
@@ -1178,6 +1315,8 @@ def start_language_batch(job_id, languages, overrides=None, kind="create", throu
             target_job = copy.copy(job)
             target_job.data = dict(job.data, direction=d)
             adapted[d] = pipeline.for_direction(target_job, shared, validate_voices=needs_voice)
+            if "translate" not in steps:   # Re-voice keeps all text: no rewriting lines to fit the speaker's time
+                adapted[d].fit_lengths = False
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
     if not job.data.get("source") and not job.data.get("source_url"):
@@ -1192,7 +1331,7 @@ def start_language_batch(job_id, languages, overrides=None, kind="create", throu
     download_url = job.data.get("source_url") if not job.data.get("source") else None
     source_keys = {key for step in shared_steps for key in pipeline.STEP_STAGES[step]}
     stages = ([("download", "Download video")] if download_url else [])
-    stages += [(key, label) for key, label in pipeline.prepare_stages(first_settings) if key in source_keys]
+    stages += [(key, label) for key, label in pipeline.prepare_stages(first_settings, job) if key in source_keys]
     for d in selected:
         target_stages = [(key, label) for key, label in pipeline.prepare_stages(adapted[d])
                          if "translate" in target_steps and key in pipeline.STEP_STAGES["translate"]]
@@ -1284,7 +1423,7 @@ def start_language_batch(job_id, languages, overrides=None, kind="create", throu
                     elif not needs_voice:
                         set_stage(j, "review")
                     record = runs.get_run(j, rid)
-                    record.update(status="done", finished=runs._now())
+                    record.update(status="done", finished=runs._now(), timings=step_times(t, f"{d}:"))
                     runs.snapshot(j, record)
                     # The next stage normally closes the current one, but this
                     # language may be last in a partially failed batch. Finish
@@ -1425,6 +1564,14 @@ def delete_run(job_id: str, rid: int):
     return job_full(job)
 
 
+@app.get("/api/nasheeds/{name}")
+def nasheed_file(name: str):
+    """One background nasheed, to preview it next to its name in the Output settings."""
+    if name not in render.nasheed_beds():
+        raise HTTPException(404, "no such nasheed")
+    return FileResponse(render.NASHEEDS / name)
+
+
 @app.get("/api/run-options")
 def run_options():
     s = Settings.load()
@@ -1447,7 +1594,10 @@ def run_options():
         "voxtral": {"id": "voxtral:mistralai/Voxtral-Mini-4B-Realtime-Arabic", "label": "Voxtral Mini 4B Realtime Arabic (Mistral) · dialects"},
     }
     whisper += [extra[k] for k in ("cohere", "audar", "voxtral", "nemo", "seamless") if k in (h.get("asr_addons") or [])]
+    if engines.fish_key(s):
+        whisper.append({"id": "fish:transcribe-1-pro", "label": "Fish Audio transcribe-1-pro · paid API, $0.36 / audio hour"})
     return {"whisper": whisper, "whisper_switchable": bool(h.get("asr_switchable")), "llm": llms,
+            "nasheeds": render.nasheed_beds(),
             "voices": [{"id": v, "label": label} for v, label in KOKORO_VOICES], "tts_engines": [e for e in VOICE_ENGINES if engines.sidecar_installed(e, s)] or list(VOICE_ENGINES),
             "defaults": runs.config_of(s),
             "last_panel": json.loads(LAST_PANEL.read_text(encoding="utf-8")) if LAST_PANEL.exists() else None}
@@ -1481,7 +1631,7 @@ def files(job_id: str, path: str):
 @app.get("/")
 def index():
     # Version the asset URLs by file time so browsers always pick up a new app.js / app.css.
-    v = int(max((STATIC / f).stat().st_mtime for f in ("app.js", "app.css")))
+    v = int(max((STATIC / f).stat().st_mtime for f in ("app.js", "app.css", "timeline.js", "shortstudio.js")))
     html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{v}}", str(v))
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 

@@ -3,8 +3,34 @@ import pathlib
 import re
 import subprocess
 
+from . import timeline
 from .checks import spoken
 from .languages import LANGUAGES, direction_codes
+
+_nvenc = None
+
+
+def has_nvenc():
+    """Whether ffmpeg can encode H.264 on the NVIDIA card (tried once with a tiny encode)."""
+    global _nvenc
+    if _nvenc is None:
+        try:
+            _nvenc = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.2",
+                                     "-c:v", "h264_nvenc", "-f", "null", "-"], capture_output=True, timeout=30).returncode == 0
+        except Exception:  # noqa: BLE001
+            _nvenc = False
+    return _nvenc
+
+
+def video_codec(crf, cpu_preset="medium"):
+    """ffmpeg arguments for the H.264 video of every render. Burned subtitles mean every frame is encoded again, and
+    x264 on the CPU was nine tenths of the render (10 s of a 4K Short: 30 s on the CPU, 5 s on the card's NVENC).
+    NVENC (constant quality) when the card has it, else x264 at -crf. NVENC's -cq of the same number came out twice
+    x264's size; crf + 4 is a little above x264's size at the same look."""
+    if has_nvenc():
+        return ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(int(crf) + 4), "-b:v", "0",
+                "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-crf", str(crf), "-preset", cpu_preset, "-pix_fmt", "yuv420p"]
 
 
 def ts(t, ass=False):
@@ -46,6 +72,11 @@ def video_fps(path):
                                  "-of", "csv=p=0", str(path)]).decode().strip()
     num, _, den = r.partition("/")
     return float(num) / float(den or 1)
+
+
+def video_duration(path):
+    return float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                          str(path)]).decode().strip())
 
 
 def _atempo_chain(rate):
@@ -163,9 +194,12 @@ def cues_for(units, s, duration, tail, width=None, max_w=None):
 
 
 def default_box(s, width, height):
-    """The default subtitle area (Settings caption_frac, fractions of the frame) in this video's pixels."""
-    fx, fy, fw, fh = (s.caption_frac or [0.0033, 0.8593, 0.9918, 0.1389])[:4]
-    return (round(fx * width), round(fy * height), round(fw * width), round(fh * height))
+    """The default subtitle area (Settings caption_frac, fractions of the frame) in this video's pixels, centred
+    across the frame: caption_frac is remembered from whichever video was rendered last, and its left edge kept
+    a box made on another video off-centre (job 20261027-152721: 82% wide from the left edge, captions bottom-left)."""
+    _fx, fy, fw, fh = (s.caption_frac or [0.0033, 0.8593, 0.9918, 0.1389])[:4]
+    fw = min(fw, 1.0)
+    return (round((1 - fw) / 2 * width), round(fy * height), round(fw * width), round(fh * height))
 
 
 def caption_area(job, s, width, height):
@@ -239,9 +273,13 @@ def write_subs(job, s, cues, width, height, skip_en=False):
            f"{en_style[0]},{en_style[1]},{en_style[2]},{en_style[3]},1",
            "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     langs = s.subtitle_languages
+    # English alone: centred in the box (both ways), so a bigger caption grows around the same spot instead of
+    # being pinned to the box's bottom edge, which is the frame's edge when the box reaches the bottom.
+    en_at = (rf"{{\an5\pos({bx + bw / 2:.0f},{by + bh / 2:.0f})}}"
+             if box and langs == "en" and tgt != "ur" else "")
     for t1, t2, en, ar in cues:
         ar = str(ar).replace("\r", "").replace("\n", r"\N")
-        en = str(en).replace("\r", "").replace("\n", r"\N")
+        en = en_at + str(en).replace("\r", "").replace("\n", r"\N")
         if langs in ("both", "ar") and ar:
             hdr.append(f"Dialogue: 0,{ts(t1, 1)},{ts(t2, 1)},AR,,0,0,0,,{ar}")
         if langs in ("both", "en") and en and not skip_en:      # skip_en: drawn in deendub style instead
@@ -292,17 +330,98 @@ GAP_MIN_S = 0.8            # a stretch this long with no dubbed voice plays the 
 GAP_FADE_S = 0.25
 
 
+NASHEEDS = pathlib.Path(__file__).resolve().parent.parent / "assets" / "nasheeds"
+BED_FADE_IN_S, BED_FADE_OUT_S = 2.0, 3.0
+VOICE_DB = -18.0           # the dubbed voice is levelled to about this (mean); a bed's level is set relative to it
+_bed_levels = {}
+
+
+def _mean_db(path):
+    if path not in _bed_levels:
+        p = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
+                           capture_output=True, text=True, errors="replace")
+        m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", p.stderr)
+        _bed_levels[path] = float(m.group(1)) if m else VOICE_DB
+    return _bed_levels[path]
+
+
+def nasheed_beds():
+    """The background nasheeds that can go under a dub (assets/nasheeds)."""
+    return sorted(p.name for p in NASHEEDS.glob("*") if p.suffix.lower() in (".mp3", ".wav", ".m4a", ".ogg", ".flac"))
+
+
+def with_bed(job, dub, name, db, voice_fx="", bed_fx="", stem=None, mute=False):
+    """The dubbed track with a background nasheed under it: looped to the track's length, fading in and out, at db
+    BELOW THE VOICE (each nasheed is first brought to the voice's loudness: their own levels differ by 10 dB or
+    more, and a quiet one at -22 dB came out 26 dB under the voice, barely audible). Mixed into the dub track before
+    the render, so the render's inputs stay the same. voice_fx / bed_fx: the Output timeline's Dub and Nasheed lane
+    edits (filters). stem: also write the bed alone, before its lane edits, for the timeline's preview. mute: the
+    Nasheed lane is muted (only the stem is written)."""
+    src = NASHEEDS / name
+    if not name or not src.exists():
+        return dub
+    import soundfile as sf
+    dur = sf.info(str(dub)).duration
+    out = job.path("work", "dub_bed.wav")
+    gain = VOICE_DB - _mean_db(src) + db
+    bed = (f"[1:a]aresample=48000,aformat=channel_layouts=mono,volume={gain:.1f}dB,"
+           f"afade=t=in:d={BED_FADE_IN_S},afade=t=out:st={max(0.0, dur - BED_FADE_OUT_S):.2f}:d={BED_FADE_OUT_S}")
+    if stem:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-stream_loop", "-1", "-i", str(src), "-filter_complex",
+                        bed.replace("[1:a]", "[0:a]") + f",aresample={timeline.PREVIEW_SR}[b]", "-map", "[b]",
+                        "-t", f"{dur:.3f}", "-ac", "1", "-c:a", "pcm_s16le", str(stem)], check=True, capture_output=True)
+    if mute:
+        return dub
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(dub), "-stream_loop", "-1", "-i", str(src), "-filter_complex",
+                    f"{bed}{bed_fx}[b];[0:a]aresample=48000{voice_fx}[v];[v][b]amix=inputs=2:duration=first:normalize=0[a]",
+                    "-map", "[a]", "-t", f"{dur:.3f}", "-c:a", "pcm_f32le", str(out)], check=True, capture_output=True)
+    return out
+
+
+ENDCARDS = pathlib.Path(__file__).resolve().parent.parent / "assets" / "endcard"
+
+
+def end_card_for(width, height):
+    """The deendub end card that fits this frame: the vertical one for portrait videos, the 16:9 one otherwise."""
+    return ENDCARDS / ("deendub_endcard_vertical.mp4" if height > width else "deendub_endcard_wide.mp4")
+
+
+def with_end_card(job, s, out, width, height):
+    """The rendered video with the deendub end card after it (Like, Follow, Repost and "the one who guides to good
+    is like the one who does it" in eight languages): scaled to fit the frame on the card's own dark ground, silent.
+    Subtitle tracks of an unburned video are kept."""
+    card = end_card_for(width, height)
+    if not card.exists():
+        return out
+    tmp = out.with_name(out.stem + "_card" + out.suffix)
+    graph = (f"[1:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x0a0c14,setsar=1,fps={video_fps(out)},format=yuv420p[cv];"
+             f"[0:v]setsar=1,format=yuv420p[mv];[0:a]aresample=48000,aformat=channel_layouts=stereo[ma];"
+             f"anullsrc=r=48000:cl=stereo,atrim=0:{video_duration(card):.3f}[ca];"
+             f"[mv][ma][cv][ca]concat=n=2:v=1:a=1[v][a]")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(out), "-i", str(card), "-filter_complex", graph,
+                    "-map", "[v]", "-map", "[a]", "-map", "0:s?", "-c:s", "copy", "-map_metadata", "0",
+                    *video_codec(s.video_crf), "-c:a", "aac", "-b:a", "192k",
+                    "-movflags", "+faststart", str(tmp)], check=True, capture_output=True)
+    tmp.replace(out)
+    return out
+
+
 def gap_envelope(units, total):
     """An ffmpeg expression in t: 1 where nobody is dubbed for GAP_MIN_S or more (before the first line, between
     lines, after the last), 0 under the dubbed voice, with GAP_FADE_S ramps. The original audio plays at this
     level and the separated background at 1 minus it: an athan, a nasheed or a sound effect between lines is heard
     as it was (the separator files a muezzin under "voice", so the background alone left it silent: job 213424)."""
     spans, t = [], 0.0
-    for u in sorted((u for u in units if u.get("place") is not None), key=lambda u: u["place"]):
-        a, b = t + 0.15, u["place"] - 0.05
+    # Where each line was laid out (place_raw), not where a timeline edit moved or trimmed it: the gap fill and the
+    # timeline's original-audio lane stay the same, and a muted original or background is the timeline's job.
+    placed = [(u.get("place_raw", u["place"]), u.get("dub_end_raw", u.get("dub_end") or u["place"]))
+              for u in units if u.get("place") is not None]
+    for start, end in sorted(placed):
+        a, b = t + 0.15, start - 0.05
         if b - a >= GAP_MIN_S:
             spans.append((a, b))
-        t = max(t, u.get("dub_end") or u["place"])
+        t = max(t, end or start)
     if total - (t + 0.15) >= GAP_MIN_S:
         spans.append((t + 0.15, total + 1))
     if not spans:
@@ -321,7 +440,8 @@ def render(job, s, units, duration, tail):
     if s.subtitle_style == "deendub":
         from .deendub_style import box_text_width
         deen_w = box_text_width(width, cb, s.caption_scale)
-    cues = cues_for(units, s, duration, tail, None if ass_target and not deen else width, deen_w)
+    shown = [u for u in units if not u.get("dub_deleted")]      # a line deleted on the timeline loses its subtitle too
+    cues = cues_for(shown, s, duration, tail, None if ass_target and not deen else width, deen_w)
     en_srt, ar_srt, ass = write_subs(job, s, cues, width, height, skip_en=deen)
     # deendub style: English captions and the logo as PNG overlays (the site's own look); Arabic stays on libass,
     # which shapes Arabic letters. A caption box set on the Output tab places the captions: centred in it, wrapping
@@ -337,29 +457,68 @@ def render(job, s, units, duration, tail):
                                       max_w=deen_w)
     dub = job.path("work", "dub_track.wav")
     bg_file = job.path("work", "background44.wav")
-    music = s.keep_background and bg_file.exists()
     plan = job.data.get("flex_plan") if s.video_flex else None
+    total = duration + tail
+    # What this run's settings put in the mix. The Output timeline shows every lane anyway (one left out, muted), and a
+    # lane muted or unmuted there overrides the settings: an unmuted Original is the original between the lines.
     keep_orig = s.original_audio_db > -60
-    env = gap_envelope(units, duration + tail) if s.fill_gaps else None
+    env_run = gap_envelope(units, total) if s.fill_gaps else None
+    in_run = {"bg": bool(s.keep_background and bg_file.exists()), "orig": bool(keep_orig or env_run),
+              "bed": bool(getattr(s, "bed_nasheed", "") and (NASHEEDS / s.bed_nasheed).exists())}
+    env_lane = env_run or gap_envelope(units, total)
+    lanes = timeline.lanes(job)
+    on = {k: (in_run[k] if lanes[k]["mute"] is None else not lanes[k]["mute"]) for k in in_run}
+
+    def lane_fx(k):
+        cut = timeline.cut_gain(lanes[k]["cuts"])
+        return ((f",volume={lanes[k]['db']}dB" if lanes[k]["db"] else "")
+                + (f",volume='{cut}':eval=frame" if cut else ""))
+    dub_fx = ",volume=0" if lanes["dub"]["mute"] else (f",volume={lanes['dub']['db']}dB" if lanes["dub"]["db"] else "")
+    try:              # the Output timeline plays these lanes before the next render
+        timeline.lane_stems(job, s, plan, keep_orig if in_run["orig"] else False,
+                            env_run if in_run["orig"] else env_lane, bg_file.exists(), total,
+                            duck=env_run if in_run["orig"] else None)
+    except Exception as e:  # noqa: BLE001 - only the timeline's preview needs them
+        print(f"timeline lanes not written: {e}")
+    bed_stem = job.path("work", "lanes", f"{timeline.lang(job)}_bed.wav")
+    if in_run["bed"]:            # a background nasheed under the whole dub (Output settings)
+        bed_stem.parent.mkdir(parents=True, exist_ok=True)
+        mixed = with_bed(job, dub, s.bed_nasheed, s.bed_db, voice_fx=dub_fx, bed_fx=lane_fx("bed"), stem=bed_stem,
+                         mute=not on["bed"])
+        if mixed != dub:
+            dub, dub_fx = mixed, ""          # the dub lane's edits went in with the bed
+    else:
+        bed_stem.unlink(missing_ok=True)
+    music = bg_file.exists() and on["bg"]
+    if not on["orig"]:          # no original voice at all: no gap fill either, and the background isn't ducked
+        keep_orig, env = False, None
+    elif in_run["orig"]:
+        env = env_run
+    else:                       # left out by the settings, unmuted on the timeline: the original between the lines
+        keep_orig, env = False, env_lane
     flex, src_a, bg_a, vin = "", "0:a", "2:a", "0:v"
     if plan:      # retime video, original and background to the dub's timeline
         ins = (["0:a"] if keep_orig or env else []) + (["2:a"] if music else [])
         flex, vin, outs = flex_filters(plan, video_fps(job.source), "0:v", ins)
         src_a, bg_a = outs.get("0:a", src_a), outs.get("2:a", bg_a)
+    orig_cut = timeline.cut_gain(lanes["orig"]["cuts"])
     # The dub, plus the separated background (music, room sound) at its own level, so it sounds recorded in the
     # original setting. The original track (the Arabic voice) is mixed in only if asked for: at -60 dB it is left out.
-    parts = ["[1:a]aresample=48000[fg]"]
+    parts = [f"[1:a]aresample=48000{dub_fx}[fg]"]
     orig_in = src_a
     if keep_orig and env:
         parts.append(f"[{src_a}]asplit=2[origA][origB]")
         src_a, orig_in = "origA", "origB"
     if keep_orig:
-        parts.append(f"[{src_a}]aresample=48000,volume={s.original_audio_db}dB,apad[orig]")
+        parts.append(f"[{src_a}]aresample=48000,volume={s.original_audio_db}dB{lane_fx('orig')},apad[orig]")
     if env:           # the original, full, where nobody is dubbed
-        parts.append(f"[{orig_in}]aresample=48000,volume='{env}':eval=frame,apad[gapfill]")
+        parts.append(f"[{orig_in}]aresample=48000,volume='{env}':eval=frame{lane_fx('orig')},apad[gapfill]")
     if music:
-        duck = f",volume='1-({env})':eval=frame" if env else ""
-        parts.append(f"[{bg_a}]aresample=48000,volume={s.background_db}dB{duck},apad[mu]")
+        # Ducked where the gap fill plays the original (which has the background in it); where the original is cut
+        # on the timeline, the background comes back so the cut isn't a silence.
+        duck = (f",volume='1-({env})*({orig_cut})':eval=frame" if env and orig_cut
+                else f",volume='1-({env})':eval=frame" if env else "")
+        parts.append(f"[{bg_a}]aresample=48000,volume={s.background_db}dB{duck}{lane_fx('bg')},apad[mu]")
     labels = "[fg]" + ("[orig]" if keep_orig else "") + ("[gapfill]" if env else "") + ("[mu]" if music else "")
     n = labels.count("[")
     mix = ";".join(parts) + ";" + (f"{labels}amix=inputs={n}:duration=first:normalize=0,alimiter=limit=0.95[a]" if n > 1
@@ -404,7 +563,10 @@ def render(job, s, units, duration, tail):
         first_sub = 3 if music else 2
         cmd += ["-map", str(first_sub), "-map", str(first_sub + 1), "-c:s", "mov_text", "-metadata:s:s:0", f"language={ISO3.get(tgt, tgt)}",
                 "-metadata:s:s:1", f"language={ISO3.get(src, src)}"]
-    cmd += ["-c:v", "libx264", "-crf", str(s.video_crf), "-preset", "medium", "-c:a", "aac", "-b:a", "192k",
+    cmd += [*video_codec(s.video_crf), "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", str(out)]
     subprocess.run(cmd, check=True, cwd=job.dir)
+    timeline.write_meta(job, total, bool(plan), in_run, s.bed_nasheed if in_run["bed"] else "")
+    if getattr(s, "end_card", False):            # the deendub end card after the dub (Output settings)
+        with_end_card(job, s, out, width, height)
     return [out, en_srt, ar_srt]

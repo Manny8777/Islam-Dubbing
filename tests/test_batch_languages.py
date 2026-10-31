@@ -65,7 +65,7 @@ class BatchLanguagesTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
         source = (Path(__file__).resolve().parents[1] / "server.py").read_text(encoding="utf-8")
-        wanted = {"Cancelled", "Task", "worker", "preserve_publishing_output", "selected_directions",
+        wanted = {"Cancelled", "Task", "worker", "preserve_publishing_output", "selected_directions", "step_times",
                   "start_language_batch", "start_new_job", "save_languages", "create_language_dubs", "rerun_language_dubs"}
         nodes = [node for node in ast.parse(source).body
                  if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted]
@@ -100,7 +100,7 @@ class BatchLanguagesTests(unittest.TestCase):
             ensure_background=lambda job, settings, *args: self.events.append(("background", job.data["direction"])),
             build_track=self.build_track,
             STEPS=["transcribe", "proofread", "translate", "voice"],
-            prepare_stages=lambda settings: [("asr", "Transcribe"), ("proof", "Proofread"), ("translate", "Translate")],
+            prepare_stages=lambda settings, job=None: [("asr", "Transcribe"), ("proof", "Proofread"), ("translate", "Translate")],
             STEP_STAGES={"transcribe": ["asr"], "proofread": ["proof"], "translate": ["translate"]},
             DUB_STAGES=[("tts", "Generate voices"), ("mix", "Mix"), ("render", "Render")],
         )
