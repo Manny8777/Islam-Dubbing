@@ -18,7 +18,7 @@ def _venv_python(name):
     return _engine(name, ".venv", *(("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")))
 
 
-VOICE_ENGINES = ("higgs", "indextts", "chatterbox", "breeze", "omnivoice", "fish")
+VOICE_ENGINES = ("higgs", "boson", "indextts", "chatterbox", "omnivoice", "fish")   # Breeze removed: old dubs move to Higgs
 
 
 def normalize_voices(voices):
@@ -27,6 +27,8 @@ def normalize_voices(voices):
     out = {}
     for sp, v in (voices or {}).items():
         v = dict(v or {})
+        if v.get("engine") == "breeze":
+            v["engine"] = "higgs"
         if v.get("engine") not in VOICE_ENGINES:
             if v.get("engine") == "silma":
                 v["voice"] = "clone"
@@ -49,6 +51,7 @@ class Settings:
     llm_api_key: str = ""
     google_api_key: str = ""                        # Gemini via Google; "" = GEMINI_API_KEY / GOOGLE_API_KEY env variable
     anthropic_api_key: str = ""                     # Claude via Anthropic; "" = ANTHROPIC_API_KEY env variable
+    boson_api_key: str = ""                         # hosted Higgs 3; "" = BOSON_API_KEY environment variable
     fish_api_key: str = ""                          # Fish Audio (paid voices); "" = FISH_API_KEY env / fish_audio= in .env
     fish_model: str = "drama-3"                     # Fish Audio voice model: drama-3 (directed) or s2.1-pro
     free_vram_between_stages: bool = False      # off: the recogniser and Higgs stay loaded; a local LLM still frees the GPU first
@@ -68,6 +71,9 @@ class Settings:
     clean_audio: bool = False                       # turn background music / noise down before Whisper and cloning
     clean_background_db: float = -18.0              # how far down (-60 = remove fully; gentler keeps fewer artefacts)
     cleaner_python: str = _venv_python("cleaner")   # Python with Demucs installed
+    # Same CPU separator/model as deendub.com. Demucs remains optional for source/reference voice cleaning.
+    mdx_python: str = _venv_python("mdx")
+    mdx_model_dir: str = _engine("mdx", "models")
     whisper_model: str = "cohere:CohereLabs/cohere-transcribe-arabic-07-2026" # speech recogniser: a Whisper size, or cohere:/nemo:/seamless:<repo>
     beam_size: int = 5
     vad_filter: bool = True
@@ -82,16 +88,17 @@ class Settings:
     speaker_detector: str = "nemotron"              # "nemotron" (NVIDIA Nemotron 3 Diarization) or "voice" (fingerprint windows)
     auto_fix: bool = True                           # the model settles disagreements itself (Arabic and English)
     keep_dhikr: bool = True                         # translate step: dhikr / tasbeeh stay in the speaker's own Arabic voice
+    keep_honorifics: bool = True                    # ... and so do honorifics (تعالى, صلى الله عليه وسلم, رضي الله عنه…)
     tashkeel: bool = True                           # proofread step: add diacritics (tashkeel) to the Arabic
     proofread_arabic: bool = True                   # proofread step: correct words that were clearly misheard
     proof_model: str = "Gemma-4-26B-A4B-It-IQ4_XS"                           # proofread step's model; "" = the translation model
     proof_batch: int = 5                            # lines per proofreading request (small models skip lines on long lists)
     proof_prompt: str = ""                          # proofread prompt; "" = the built-in one (pipeline.PROOF_PROMPT)
-    asr_second_pass: bool = True                   # 2nd Whisper pass (beam 10, no VAD); flags words they disagree on
+    asr_second_pass: bool = True                   # Cohere: compare Whisper large-v3 in proofreading; Whisper: strict repeat pass
 
     # Translation
     llm_model: str = "Gemma-4-26B-A4B-It-IQ4_XS"            # the Setup page recommends one for your GPU
-    temperature: object = 0.2                       # None = not sent: each model keeps its own default (Claude: never sent)
+    temperature: object = None                      # not sent: each model keeps its own default (no setting)
     translation_prompt: str = ""                    # the translation prompt; "" = the built-in one (pipeline.PROMPT)
     lines_per_request: int = 30
     second_model: str = ""                          # 2nd-opinion translation model, "" = off; flags lines that differ
@@ -117,9 +124,13 @@ class Settings:
     squeeze_pauses: bool = False                    # cut pauses inside each voiced line to the Arabic's longest
     fast_retake: bool = False                       # voice an overrunning line again, faster (up to max_natural_speed)
     max_natural_speed: float = 1.0                  # an overrunning line is voiced again up to this much faster
-    max_speedup: float = 1.25
+    max_speedup: float = 1.25                       # last resort: a line still too long after rewording plays this much faster
+    comfortable_speed: float = 1.1                  # fit_lengths rewords any line that would need more than this speed-up,
+                                                    # so the English keeps a natural pace into kept Arabic (job
+                                                    # youtube_com_20261105-223406: 20 of 24 lines at 1.35-1.5x sat next to
+                                                    # a verse, the English rushed and then the Arabic came at its own pace)
     fit_lengths: bool = True                        # video_flex off: rewrite lines too long / too short for the speaker's time, re-voice
-    follow_pauses: bool = True                      # video_flex off: the English pauses where the speaker pauses (silence only)
+    follow_pauses: bool = True                      # the English pauses where the speaker pauses (silence only)
     stop_at: str = ""                               # where Redo everything stops for review: "transcript" (before the
                                                     # translation model), "translation" (before voicing) or "" (run through)
     auto_dub: bool = False                          # True: new videos start dubbing at once; False: wait for Start all
@@ -128,8 +139,14 @@ class Settings:
     # Output
     burn_subtitles: bool = True
     subtitle_languages: str = "en"                  # both | en | ar | none
-    subtitle_style: str = "classic"                 # deendub (as on deendub.com, dubber/deendub_style.py) | classic
+    subtitle_style: str = "youtube"                 # youtube (each line at the bottom, render.write_subs) | deendub (as on deendub.com, dubber/deendub_style.py) | classic
     deendub_logo: bool = False                       # deendub.com logo bottom-right, as on the site
+    settle_flags: bool = True                        # flagged lines go back to the translation model to be fixed or
+                                                     # confirmed (dubber/settle.py), instead of waiting for a person
+    verse_captions: bool = True                      # Quran kept in the original audio gets its verses as its caption,
+                                                     # in the dub language's translation (quran.VERSE_TEXTS, Tanzil)
+    caption_highlight: bool = True                   # deendub captions: the word being spoken in orange (word times
+                                                     # from Whisper on the finished dub track, render.dub_words)
     ar_voice_engine: str = "chatterbox"              # legacy saved runs; shared voices now choose every target's engine
     bed_nasheed: str = ""                          # a background nasheed (assets/nasheeds) looped under the dub; "" = none
     bed_db: float = -22.0                           # its level, in dB below the dubbed voice
@@ -143,7 +160,7 @@ class Settings:
     ur_voice_engine: str = "higgs"                 # legacy saved runs; Urdu still requires Higgs in shared voices
     pt_voice_engine: str = "higgs"                 # legacy saved runs; ignored by shared project presets
     caption_scale: float = 1.5                      # burned caption size: 1.0 = deendub.com's (5.8% of the width)
-    cover_caption_box: bool = True                  # paint over captions already burned into the source
+    cover_caption_box: bool = False                 # opt in to painting over captions already burned into the source
     # default subtitle area as fractions of the frame [x, y, w, h] (fits any video size); set from job 121118
     caption_frac: list = field(default_factory=lambda: [0.0033, 0.8593, 0.9918, 0.1389])
     box_x: int = 34
@@ -155,8 +172,10 @@ class Settings:
     subtitle_chunk_chars: int = 85
     original_audio_db: float = -60.0                # the original track under the dub; -60 = left out (dub + background only)
     keep_background: bool = False                    # put the separated music / room sound back at full level under the dub
-    timeline_lanes: bool = True                     # separate the background even when it's left out, so the Output timeline can show it (once per video)
+    timeline_lanes: bool = True                     # legacy setting; timeline previews never trigger background separation
     background_db: float = -2.0                      # its level: 0 = as in the original
+    room_echo: bool = False                          # give the dub the original's room echo, and the room sound under
+                                                     # it (dubber/room.py; needs the MDX background)
     video_crf: int = 20
 
     @classmethod
@@ -168,6 +187,8 @@ class Settings:
                 if hasattr(s, k):
                     setattr(s, k, v)
         s.voices = normalize_voices(s.voices)
+        s.temperature = None      # every model at its own default: the setting was removed (owner, 2026-11-03)
+        s.tone_from_audio = False  # only Breeze used it, and Breeze is gone
         return s
 
     def save(self):

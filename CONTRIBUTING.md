@@ -60,6 +60,12 @@ found (the page makes them easy to spot). Wording that differs but means the sam
 3. Match the surrounding code: plain names, short comments that say why, no new dependencies without a reason.
 4. Screenshots for interface changes.
 
+Interface labels support English and Arabic through `web/i18n.js`. Add both versions when introducing labels or
+status messages. Keep user-authored text marked with `data-user-content`, and never translate input values or
+model identifiers. Arabic layouts flow right-to-left while video controls and time-based editors stay left-to-right.
+Run `node --test tests/ui_checkpoints.test.cjs tests/ui_i18n.test.cjs` for frontend decision and language checks
+(Node.js only; no extra packages), and check both languages in the browser.
+
 ## Other platforms
 
 The installer is Windows + NVIDIA first. Linux and macOS ports are very welcome: start with the `cloud` profile

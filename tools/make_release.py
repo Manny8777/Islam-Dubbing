@@ -20,7 +20,8 @@ SECRETS = [
     ("OpenAI-style key", re.compile(r"\bsk-[A-Za-z0-9]{32,}")),
     ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}")),
     # a filled-in key field ("ANTHROPIC_API_KEY"-style environment variable names are fine)
-    ("key in JSON", re.compile(r'"(?:[a-z_]*api_key|admin_token|hf_token)"\s*:\s*"(?![A-Z_]+")[^"]{8,}"')),
+    ("key in JSON", re.compile(r'"(?:[a-z_]*api_key|admin_token|submission_token|hf_token|access_token|refresh_token|id_token)"\s*:\s*"(?![A-Z_]+")[^"]{8,}"')),
+    ("DeenDub studio key", re.compile(r'dd_studio_[a-f0-9]{64}')),
 ]
 
 

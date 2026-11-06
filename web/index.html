@@ -4,39 +4,79 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeenDub Studio</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2310b981'/><text x='16' y='22' font-size='16' text-anchor='middle' fill='white' font-family='Arial'>ع</text></svg>">
+  <meta name="description" content="A local dubbing studio for Islamic talks. Translate, review, and create multilingual videos with care.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230f3d2e'/><text x='16' y='22' font-size='16' text-anchor='middle' fill='%23fffdf7' font-family='Arial'>ع</text></svg>">
   <link rel="stylesheet" href="/static/app.css?v={{v}}">
+  <script src="/static/i18n.js?v={{v}}"></script>
 </head>
 <body>
+<a class="skip-link" href="#main">Skip to workspace</a>
 <div class="app">
   <header class="top">
     <a class="brand" href="#/"><div class="logo">ع</div>DeenDub Studio <small>Local workspace</small></a>
+    <div class="mode-switch" role="group" aria-label="Workspace mode"><button type="button" data-mode="simple" aria-pressed="true">Simple</button><button type="button" data-mode="advanced" aria-pressed="false">Advanced</button></div>
     <div class="pills" id="pills"></div>
     <button class="btn history-toggle" id="historyBtn" aria-expanded="false" aria-controls="historySidebar">History</button>
-    <button class="btn ghost" id="themeBtn" title="Light / dark">◐</button>
+    <button class="btn ghost" id="themeBtn" title="Switch color theme" aria-label="Switch color theme">◐</button>
+    <button class="btn ghost language-toggle" id="languageBtn" type="button" title="تغيير لغة الواجهة إلى العربية" aria-label="تغيير لغة الواجهة إلى العربية"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span lang="ar">العربية</span></button>
     <button class="btn" id="setupBtn" title="Check that everything is installed"><i class="dot"></i>Setup</button>
     <button class="btn" id="settingsBtn">⚙ Settings</button>
+    <a class="btn ghost top-support" href="https://deendub.com/#/donate" target="_blank" rel="noopener noreferrer" aria-label="Support DeenDub (opens in a new tab)"><span aria-hidden="true">♡</span> Support</a>
   </header>
 
   <aside class="side" id="historySidebar" aria-label="Project history">
-    <div class="history-drawer-heading"><h2>Project history</h2><button class="btn sm" id="closeHistory" aria-label="Close history">✕</button></div>
-    <div class="drop" id="sideDrop"><b>＋ New dub</b><span class="muted">Drop videos or click to choose</span></div>
+    <div class="history-drawer-heading"><h2>Project history</h2><button class="btn sm ghost" id="closeHistory" aria-label="Hide project history">←</button></div>
+    <a class="workspace-home" href="#/">＋ New project <span>↗</span></a>
+    <details class="quick-import"><summary>Quick import</summary>
+    <div class="drop" id="sideDrop" role="button" tabindex="0" aria-label="Choose videos to import"><b>Upload videos</b><span class="muted">Drop files or click to browse</span></div>
     <label class="side-language" for="sideDir">Source language</label>
     <select class="dirpick" id="sideDir" title="Language spoken in the new video">
       <option value="ar-en">Arabic source</option><option value="en-ar">English source</option></select>
-    <form class="urlform" id="sideUrl"><input placeholder="…or paste a YouTube / X / TikTok link" autocomplete="off"><button class="btn sm primary">Add</button><input class="part" placeholder="Only part? e.g. 32:10-38:55" autocomplete="off"></form>
-    <div class="search"><input id="search" placeholder="Search history…"></div>
+    <form class="urlform" id="sideUrl"><input aria-label="Video link" placeholder="Paste a video link" autocomplete="off"><button class="btn sm primary">Add</button><input class="part" aria-label="Optional clip time range" placeholder="Time range, e.g. 32:10-38:55" autocomplete="off"></form>
+    </details>
+    <div class="library-heading">Your projects <span>WORKSPACE</span></div>
+    <div class="search"><input id="search" aria-label="Search projects" placeholder="Search projects…"></div>
     <div class="jobs" id="jobs"></div>
+    <div class="side-footer"><span class="footer-mark">ع</span><div><b>Made to share knowledge.</b><a class="support-link" href="https://deendub.com/#/donate" target="_blank" rel="noopener noreferrer">Support DeenDub <span aria-hidden="true">♡ ↗</span></a><a href="https://github.com/Manny8777/Islam-Dubbing" target="_blank" rel="noopener noreferrer">Explore the project ↗</a></div></div>
   </aside>
 
-  <main id="main"></main>
+  <main id="main" tabindex="-1"></main>
 </div>
 
 <button class="history-backdrop" id="historyBackdrop" aria-label="Close history" tabindex="-1" hidden></button>
 <input type="file" id="fileInput" accept="video/*,.mkv,.mov,.mp4,.webm" class="hidden" multiple>
-<div class="toasts" id="toasts"></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 <div id="drawerRoot"></div>
 <audio id="lineAudio" class="hidden"></audio>
+<dialog class="usage-pledge" id="usagePledge" lang="ar" dir="rtl" aria-labelledby="pledgeTitle" data-launch="{{pledge_launch}}">
+  <header class="pledge-header"><h2 id="pledgeTitle" tabindex="-1">تعهّد قبل استخدام الأداة</h2><div class="pledge-languages" role="group" aria-label="Language / اللغة"><button class="btn sm" type="button" data-pledge-lang="ar" lang="ar" aria-pressed="true">العربية</button><button class="btn sm" type="button" data-pledge-lang="en" lang="en" aria-pressed="false">English</button></div></header>
+  <div class="pledge-content" tabindex="0" aria-label="نص التعهّد وضوابط الاستخدام">
+    <div data-pledge-content="ar">
+    <p>هذه الأداة لخدمة الإسلام، ونشر العلم النافع، وتزكية النفوس، وإيصال ذلك إلى الناطقين باللغات الأخرى.</p>
+    <p>عن عائشة رضي الله عنها قالت: قال رسول الله ﷺ:</p>
+    <blockquote><strong>«سَدِّدُوا وقارِبُوا، واعْلَمُوا أنْ لَنْ يُدْخِلَ أحَدَكُمْ عَمَلُهُ الجَنَّةَ، وأنَّ أحَبَّ الأعْمالِ إلى اللَّهِ أدْوَمُها وإنْ قَلَّ»</strong>.</blockquote>
+    <p><a href="https://hadith.dev/hadith/10018" target="_blank" rel="noopener noreferrer">المصدر</a></p>
+    <h3>ضوابط الاستخدام</h3>
+    <p>الأداة مخصّصة لنشر المحتوى الموافق لمنهج أهل السنّة والجماعة، ويُمنع استخدامها لنشر محتوى يخالف هذا المنهج، أو لإثارة النزاعات والمشاحنات المذهبية، أو للإساءة إلى أي شخص أو جماعة.</p>
+    <h3>التعهّد</h3>
+    <p>«أُقسم بالله ألّا أستخدم هذه الأداة في نشر الباطل، أو تحريف كلام الآخرين، أو إثارة الفتن والمشاحنات المذهبية، أو الإساءة والتشهير. وأن ألتزم بضوابط الاستخدام، وأتحرّى صحة المحتوى وأمانة ترجمته، وأستخدمها فيما ينفع الناس ويعرّفهم بالإسلام بالحكمة والموعظة الحسنة».</p>
+    </div>
+    <div data-pledge-content="en" hidden>
+      <p>This tool serves Islam by spreading beneficial knowledge, nurturing spiritual growth, and making this knowledge accessible to speakers of other languages.</p>
+      <p>Aishah (may Allah be pleased with her) reported that the Messenger of Allah ﷺ said:</p>
+      <blockquote><strong>“Aim to do what is right and come as close to it as you can. Know that none of you will enter Paradise through their deeds alone, and that the deeds most beloved to Allah are those done consistently, even if they are few.”</strong></blockquote>
+      <p><a href="https://hadith.dev/hadith/10018" target="_blank" rel="noopener noreferrer">Source (Arabic)</a></p>
+      <h3>Usage rules</h3>
+      <p>This tool is intended for content consistent with the methodology of Ahl al-Sunnah wa al-Jamaah. It must not be used to publish content contrary to that methodology, provoke sectarian disputes or hostility, or abuse any person or group.</p>
+      <h3>The pledge</h3>
+      <p>“I swear by Allah that I will not use this tool to spread falsehood, distort other people's words, provoke discord or sectarian hostility, or abuse or defame others. I will follow the usage rules, verify the accuracy of the content and the faithfulness of its translation, and use this tool for what benefits people and introduces them to Islam with wisdom and good counsel.”</p>
+    </div>
+  </div>
+  <form class="pledge-footer" id="pledgeForm" autocomplete="off">
+    <label class="pledge-acknowledgement"><input type="checkbox" id="pledgeAcknowledgement" required autocomplete="off"><strong id="pledgeAcknowledgementText">قرأت التعهّد وضوابط الاستخدام، وأُقسم بالله على الالتزام بها.</strong></label>
+    <button class="btn primary" id="pledgeContinue" type="submit" disabled>أوافق وأتابع</button>
+  </form>
+</dialog>
 <script src="/static/app.js?v={{v}}"></script>
 <script src="/static/timeline.js?v={{v}}"></script>
 <script src="/static/shortstudio.js?v={{v}}"></script>

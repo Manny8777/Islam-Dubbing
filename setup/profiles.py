@@ -10,31 +10,31 @@ GEMMA_8GB = GEMMA + "-8GB"
 COHERE = "cohere:CohereLabs/cohere-transcribe-arabic-07-2026"
 
 # components: speech (recogniser + speakers), chatterbox (voice match), enhance (voice clean-up), cleaner (Demucs
-# background), higgs (audio.cpp + Higgs 3), llm (llama.cpp + llama-swap + Gemma)
+# source/reference cleaning), mdx (CPU background, as on deendub.com), higgs (audio.cpp + Higgs 3), llm (Gemma)
 PROFILES = {
     "local16": {
         "summary": "everything on this PC; NVIDIA 16 GB+ (translator fully on the card)",
-        "components": ["speech", "chatterbox", "enhance", "cleaner", "higgs", "llm"], "torch": "cuda", "disk_gb": 60,
+        "components": ["speech", "chatterbox", "enhance", "cleaner", "mdx", "higgs", "llm"], "torch": "cuda", "disk_gb": 60,
         "settings": {"llm_model": GEMMA, "proof_model": GEMMA, "whisper_model": COHERE, "free_vram_between_stages": False},
         "keys": [],
     },
     "local8": {
         "summary": "everything on this PC; NVIDIA 8-12 GB + 32 GB RAM (translator partly in RAM, a little slower)",
-        "components": ["speech", "chatterbox", "enhance", "cleaner", "higgs", "llm"], "torch": "cuda", "disk_gb": 60,
+        "components": ["speech", "chatterbox", "enhance", "cleaner", "mdx", "higgs", "llm"], "torch": "cuda", "disk_gb": 60,
         "settings": {"llm_model": GEMMA_8GB, "proof_model": GEMMA_8GB, "whisper_model": COHERE,
                      "free_vram_between_stages": True},
         "keys": [],
     },
     "hybrid": {
         "summary": "transcription and voices on this PC (NVIDIA 8 GB+); proofreading + translation through Claude or Gemini",
-        "components": ["speech", "chatterbox", "enhance", "cleaner", "higgs"], "torch": "cuda", "disk_gb": 40,
+        "components": ["speech", "chatterbox", "enhance", "cleaner", "mdx", "higgs"], "torch": "cuda", "disk_gb": 40,
         "settings": {"llm_model": "claude-sonnet-5-5", "proof_model": "claude-sonnet-5-5", "whisper_model": COHERE,
                      "free_vram_between_stages": True},
         "keys": ["anthropic_api_key|google_api_key"],
     },
     "cloud": {
         "summary": "no suitable NVIDIA card: text through Claude or Gemini, voices + transcription through Fish Audio",
-        "components": ["speech", "chatterbox"], "torch": "cpu", "disk_gb": 15,
+        "components": ["speech", "chatterbox", "mdx"], "torch": "cpu", "disk_gb": 15,
         "settings": {"llm_model": "claude-sonnet-5-5", "proof_model": "claude-sonnet-5-5",
                      "whisper_model": "fish:transcribe-1-pro", "free_vram_between_stages": True,
                      "enhance_voice": False, "keep_background": False, "timeline_lanes": False,

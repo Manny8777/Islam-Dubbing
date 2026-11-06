@@ -93,17 +93,18 @@ def check_line(u, glossary, low_conf_threshold=0.5, source_language=None, target
     ar, en = re.sub(r"[ً-ْٰـ]", "", u.get("ar", "")), u.get("en", "")
     if not en.strip():
         return [f"no {target_name}"]
-    source_neg, target_neg = NEGATIONS.get(source, EN_NEG), NEGATIONS.get(target, EN_NEG)
-    na, ne = len(source_neg.findall(ar)), len(target_neg.findall(en))
-    if na and not ne:
+    source_neg, target_neg = NEGATIONS.get(source), NEGATIONS.get(target)
+    na = len(source_neg.findall(ar)) if source_neg else 0
+    ne = len(target_neg.findall(en)) if target_neg else 0
+    if source_neg and target_neg and na and not ne:
         warn.append(f"NEGATION LOST: {source_name} has {na} negation(s), {target_name} has none")
-    elif na > ne:
+    elif source_neg and target_neg and na > ne:
         warn.append(f"negation count: {source_name} {na}, {target_name} {ne}")
-    elif ne and not na:
+    elif source_neg and target_neg and ne and not na:
         warn.append(f"{target_name} has a negation but the {source_name} shows none: check the {source_name}"
                     + (" (Whisper may have misheard «لا»)" if source == "ar" else " transcript"))
     # «إياك أن تفعل» is a warning AGAINST doing it. "beware that you demand…" reads as an instruction to do it.
-    if source == "ar" and re.search(r"إياك|إياكم", ar) and not re.search(WARNINGS.get(target, WARNINGS["en"]), en, re.I):
+    if source == "ar" and re.search(r"إياك|إياكم", ar) and (target not in WARNINGS or not re.search(WARNINGS[target], en, re.I)):
         warn.append(f"«إياك أن…» means 'beware of / never …'; the {target_name} may read as an instruction to do it")
     for t in glossary if target == "en" else []:
         if t["ar"] in ar and not any(e.lower() in en.lower() for e in t["en"]):
@@ -120,7 +121,7 @@ def check_line(u, glossary, low_conf_threshold=0.5, source_language=None, target
     if not u.get("en_auto"):
         if target in ("en", "fr"):
             warn += translation_disagreements(en, u.get("en_alt", ""))
-        elif u.get("en_alt"):
+        elif u.get("en_alt") and target_neg:
             second = len(target_neg.findall(u["en_alt"]))
             if (ne == 0) != (second == 0) or abs(ne - second) >= 2:
                 warn.append(f"second model has {second} negation(s), main has {ne}")

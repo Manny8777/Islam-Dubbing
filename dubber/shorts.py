@@ -204,7 +204,7 @@ def make_short(parent, spec, log=print, on_stage=lambda *a, **k: None):
                         v[k] = round(v[k] - da, 3)
                 v["start"], v["end"] = round(max(0.0, u["start"] - s0), 3), round(max(0.0, u["end"] - s0), 3)
                 shifted.append(v)
-            child.data.update({"direction": d, "units": shifted, "flex_plan": cut_plan(plan, s0, s1) if plan else None,
+            child.data.update({"direction": d, "units": [v for v in shifted if not v.get("recitation")], "flex_plan": cut_plan(plan, s0, s1) if plan else None,
                                "share": None, "outputs": []})
             log(f"{name}: rendering the short ({len(shifted)} lines)…")
             sc = _settings(child)

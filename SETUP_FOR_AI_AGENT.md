@@ -15,6 +15,47 @@ Python, CUDA or GPUs.
   If you can't fix it, stop and show the person the last 20 lines of the output.
 - Work only inside the project folder (the folder that contains this file).
 
+## First: is the studio already installed? Then update, never reinstall over it
+
+Before anything else, look for an existing copy: the current folder, and folders named `Islam-Dubbing` or
+`islam-dubbing` on the Desktop, in Documents and in the user folder. A copy is a folder holding `server.py` and
+`dubber\`, usually with `settings.json` and `.venv\`. Ask the person whether they use the studio already and where.
+
+**If they have it, this is an update.** People (sometimes with their own AI agent, or guided by the studio's
+author) change settings, prompts and even the code to suit how they work. Those changes are theirs and must survive:
+bring in only what changed upstream, and keep everything they changed. Do not run steps 0-4 below; follow these:
+
+1. **Back up first.** Copy the whole folder, except the large `.venv\`, `engines\`, `models\` and `workspace\`
+   folders, to `<folder>-backup-<date>` next to it. Tell the person where the backup is.
+2. **Find what they changed.**
+   - With git (the folder has `.git\`): `git status` and `git diff` list their changes to the code. `settings.json`
+     is never in git; it is always theirs.
+   - Without git (installed from a ZIP): download the latest version into a **separate** folder
+     (`git clone https://github.com/Manny8777/Islam-Dubbing <temp folder>`). For each file in their copy that differs
+     from the new one, check whether their file is any earlier published version: `git log --all --oneline
+     --find-object=<hash>` in the clone, with `<hash>` from `git hash-object <their file>`. A match means they
+     didn't touch it and it can be replaced; no match means **they changed it**.
+3. **Explain before changing anything.** In plain words, tell the person which of their own changes you found and
+   what the update brings, then ask to go ahead.
+4. **Update, keeping their changes.**
+   - With git: `git stash`, then `git pull`, then `git stash pop`. Where both sides changed the same lines, git marks
+     a conflict: keep the person's intent and add the new behaviour around it; if you can't do both, keep theirs
+     and tell them what the update would have changed there. Never `git reset --hard`, `git checkout -- <file>`,
+     `git clean` or force anything that discards their work.
+   - Without git: copy over only the files they didn't change, and add new files. For each file they did change,
+     merge the upstream changes into their version by hand (or leave theirs and tell them), never overwrite it.
+   - Never replace or delete `settings.json`, `workspace\`, `assets\nasheeds\`, their end cards or logos, or
+     `engines\llama-swap\config.yaml` if they edited it.
+5. **Install what's new**: `uv run --python 3.11 --no-project setup\install.py --profile <their profile> --yes`.
+   It only adds what's missing and keeps the settings already in `settings.json`. **Never** pass
+   `--reset-settings` in an update. Their profile is the one they installed with; if unsure, run step 1's detector
+   and ask them.
+6. Run the checks in step 5 and the tests (`.venv\Scripts\python.exe -m unittest discover -s tests`). A test that
+   fails because of the person's own deliberate change is expected: say so instead of "fixing" their change back.
+7. Tell the person what changed, which of their own changes you kept, and where the backup is.
+
+**If they don't have it**, install it fresh from step 0.
+
 ## Step 0: get the code
 
 If the person doesn't have the project folder yet:
@@ -68,6 +109,16 @@ Ask for these before installing, so the install isn't interrupted.
 
 Walk the person through each website step by step. They paste the key to you; you save it as shown in step 4.
 
+**Optional subscription connections:** proofreading and translation can instead use Gemini or ChatGPT sign-in
+from **Settings → Services → Use your AI subscription** (Simple mode: **Connect subscriptions**). See README.md
+for the sign-in steps. The in-app Windows installer adds Google's Antigravity CLI with release checksum verification.
+ChatGPT uses OpenAI's sign-in preview; available models depend on the account. Let the person complete browser
+sign-in and consent themselves. Never read or copy a provider's browser or CLI credentials. Subscription sessions
+are provider-managed outside the repository and must not be copied into settings or backups of the project.
+Antigravity uses a shared Google session; disconnecting the studio must not delete that shared session. The old
+Gemini CLI is retired for personal accounts. After sign-in, explicitly choose the model for the idle project and future defaults; requests use
+the account's limits, one at a time, without paid API fallback. Existing API-key choices remain available.
+
 ## Step 3: install
 
 ```powershell
@@ -93,9 +144,20 @@ echoing the key in a command line that gets logged:
 .venv\Scripts\python.exe -c "import json,getpass; p='settings.json'; s=json.load(open(p,encoding='utf-8')); s['anthropic_api_key']=getpass.getpass('Anthropic key: '); json.dump(s,open(p,'w',encoding='utf-8'),ensure_ascii=False,indent=2)"
 ```
 
-Field names: `anthropic_api_key`, `google_api_key`, `fish_api_key`. (The person can also paste them in the app:
+Field names: `anthropic_api_key`, `google_api_key`, `fish_api_key`, `boson_api_key`. (The person can also paste them in the app:
 Settings → Services.) If they use Gemini instead of Claude, also set `llm_model` and `proof_model` to
 `gemini-flash-latest` (free tier) or `gemini-pro-latest` (paid).
+
+**Optional hosted voices:** a person can use Boson's hosted Higgs 3 while keeping transcription and speaker
+detection on their PC. They save their own Boson key in **Settings → Services** and then select **Boson (Cloud
+Higgs 3)** in the speaker's audio model choices. It is a paid service with up to 64 simultaneous requests across
+the studio; account limits may be lower. The local Higgs model is not needed for Boson voicing. Do not overwrite
+existing voice choices or enable paid calls without the person's authorization.
+
+For the Cohere/Whisper/Sonnet workflow, **2nd pass** adds Whisper large-v3's independent transcription. The same
+Sonnet proofreading request receives both labelled transcriptions and settles their differences; do not add a
+separate AI settlement pass. **Detect speakers** controls Nemotron independently. **Put the background back**
+controls whether MDX runs for videos; paired WAV projects use their supplied background instead.
 
 ## Step 5: check
 
@@ -123,13 +185,8 @@ It opens http://127.0.0.1:7860. Tell the person:
 
 ## Updating later
 
-```powershell
-git pull
-uv run --python 3.11 --no-project setup\install.py --profile <same profile> --yes
-```
-
-(If they downloaded a ZIP instead of using git: download the new one, unzip it over the old folder keeping
-`settings.json`, `engines\`, `models\`, `workspace\` and `services\speech\.venv`, then run the install command.)
+Follow **"First: is the studio already installed?"** at the top of this file. Never unzip a new version over the
+old folder or pull in a way that overwrites the person's own changes.
 
 ## If something goes wrong while dubbing
 

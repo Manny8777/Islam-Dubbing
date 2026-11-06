@@ -30,17 +30,20 @@ class Job:
 
 class LanguageRoutingTests(unittest.TestCase):
     def test_catalog_and_brazilian_default(self):
-        self.assertEqual(set(languages.DIRECTIONS), {"ar-en", "en-ar", "ar-fr", "ar-es", "ar-ur", "ar-pt", "ar-de", "ar-zh", "ar-bs"})
+        required = {"bn", "en", "fr", "de", "hi", "id", "it", "ja", "ko", "ms", "no", "fa", "pt", "ru", "es", "sw", "th", "tr", "ur"}
+        self.assertEqual(set(languages.DIRECTIONS), {f"ar-{c}" for c in required | {"zh", "bs"}} | {"en-ar"})
         self.assertTrue(languages.direction_info("ar-ur")["target_rtl"])
         self.assertEqual(languages.direction_info("ar-pt")["locale"], "pt-BR")
-        self.assertEqual(languages.LANGUAGES["ur"]["voice_engines"], ["higgs", "omnivoice"])
+        self.assertEqual(languages.LANGUAGES["ur"]["voice_engines"], ["higgs", "boson", "omnivoice"])
         self.assertEqual(languages.LANGUAGES["pt"]["iso3"], "por")
+        self.assertTrue(languages.direction_info("ar-fa")["target_rtl"])
+        self.assertNotIn("am", languages.LANGUAGES)
 
     def test_all_new_targets_preserve_shared_voices_without_mutating_defaults(self):
         original = Settings()
         original.voices = {"S1": {"engine": "higgs", "voice": "clone", "speed": 1.12, "follow_line": False},
                            "S2": {"engine": "higgs", "voice": "bm_lewis", "speed": .94}}
-        for target in ("es", "ur", "pt"):
+        for target in (code for code in languages.LANGUAGES if code != "ar"):
             with self.subTest(target=target):
                 selected = pipeline.for_direction(Job(".", f"ar-{target}"), original)
                 self.assertEqual(set(selected.voices), {"S1", "S2"})
@@ -53,6 +56,10 @@ class LanguageRoutingTests(unittest.TestCase):
                 self.assertNotIn("lang", original.voices["S1"])
         self.assertEqual(Settings().fr_voice_engine, "higgs")
         self.assertEqual(Settings().ar_voice_engine, "chatterbox")
+
+    def test_removed_language_is_not_a_valid_direction(self):
+        with self.assertRaisesRegex(ValueError, "Unknown dub direction"):
+            languages.direction_codes("ar-am")
 
     def test_chatterbox_supported_choices_and_urdu_rejected_before_generation(self):
         settings = Settings()
@@ -82,6 +89,20 @@ class LanguageRoutingTests(unittest.TestCase):
 
 
 class TranslationTests(unittest.TestCase):
+    def test_new_scripts_and_whitespace_free_timing_budgets(self):
+        for code, script in (("bn", "Bengali"), ("hi", "Devanagari"), ("ja", "kanji"),
+                             ("ko", "Hangul"), ("fa", "Persian Arabic"), ("th", "Thai script"), ("no", "Bokmål")):
+            self.assertIn(script, pipeline.target_translation_prompt(code))
+        for lang, text in (("ja", "アッラーへの感謝を決して忘れてはいけません。"),
+                           ("th", "จงอย่าลืมการรำลึกถึงอัลลอฮ์"), ("zh", "不要忘记真主赐予你的一切恩典。")):
+            self.assertGreater(pipeline.fitting_size(text, lang), 10)
+            self.assertGreater(pipeline._higgs_word_count(text), 3)
+        self.assertEqual(pipeline.fitting_size("Do not forget Allah.", "en"), 4)
+
+    def test_unknown_negation_rules_do_not_apply_english_rules_to_other_scripts(self):
+        unit = {"ar": "لا تنس الله", "en": "アッラーを忘れないでください。", "start": 0, "end": 8}
+        self.assertFalse(any("NEGATION LOST" in w for w in checks.check_line(unit, [], target_language="ja")))
+
     def test_prompt_target_terms_script_and_dhikr_contract(self):
         for code, name in (("es", "Spanish"), ("ur", "Urdu"), ("pt", "Brazilian Portuguese")):
             prompt = pipeline.target_translation_prompt(code, keep_dhikr=True)
@@ -163,6 +184,14 @@ class TranslationTests(unittest.TestCase):
 
 
 class TrackAndCaptionTests(unittest.TestCase):
+    def test_every_target_has_a_complete_verified_quran_translation(self):
+        from dubber import quran
+        for target in languages.LANGUAGES:
+            with self.subTest(target=target):
+                self.assertEqual(len(quran._verse_texts(target)), 6236)
+                self.assertTrue(quran.verse_text((112, 1, 4), target))
+        self.assertEqual(quran.verse_text((112, 1, 1), "unknown"), "")
+
     def test_language_switch_preserves_french_and_each_target_outputs(self):
         job = Job(".", "ar-fr")
         job.units[0]["en"] = "Texte français."
@@ -184,7 +213,7 @@ class TrackAndCaptionTests(unittest.TestCase):
         tracks.switch(job, "ar-ur")
         self.assertNotIn("target_language", job.units[0])
 
-    def test_subtitles_are_written_to_language_folder_and_urdu_uses_nastaliq(self):
+    def test_subtitles_are_written_to_language_folder_and_urdu_uses_naskh(self):
         with tempfile.TemporaryDirectory() as temp:
             settings = Settings()
             for code in ("es", "ur", "pt"):
@@ -197,7 +226,7 @@ class TrackAndCaptionTests(unittest.TestCase):
                 self.assertEqual(render.target_uses_ass(job), code == "ur")
                 if code == "ur":
                     ass_text = ass.read_text(encoding="utf-8-sig")
-                    self.assertIn("Nastaliq", ass_text)
+                    self.assertIn("Noto Naskh Arabic", ass_text)        # clearer than Nastaliq at caption size (owner, 2026-11-02)
                     self.assertIn(r"۔\Nاللہ", ass_text)
             self.assertEqual(render.ISO3["pt"], "por")
 

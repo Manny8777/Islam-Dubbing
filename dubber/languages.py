@@ -8,7 +8,7 @@ LANGUAGES = {
     "ar": {"name": "Arabic", "native_name": "العربية", "rtl": True, "iso3": "ara", "locale": "ar",
            "voice_engines": ["higgs", "chatterbox", "omnivoice"], "default_engine": "chatterbox"},
     "en": {"name": "English", "native_name": "English", "rtl": False, "iso3": "eng", "locale": "en",
-           "voice_engines": ["higgs", "indextts", "chatterbox", "breeze", "omnivoice", "fish"], "default_engine": "higgs"},
+           "voice_engines": ["higgs", "indextts", "chatterbox", "omnivoice", "fish"], "default_engine": "higgs"},
     "fr": {"name": "French", "native_name": "Français", "rtl": False, "iso3": "fra", "locale": "fr",
            "voice_engines": ["higgs", "chatterbox", "omnivoice"], "default_engine": "higgs"},
     "es": {"name": "Spanish", "native_name": "Español", "rtl": False, "iso3": "spa", "locale": "es",
@@ -26,7 +26,31 @@ LANGUAGES = {
            "voice_engines": ["higgs", "omnivoice"], "default_engine": "higgs"},
 }
 
-DIRECTIONS = {f"ar-{code}": ("Arabic", LANGUAGES[code]["name"]) for code in ("en", "fr", "es", "ur", "pt", "de", "zh", "bs")}
+# Higgs 3's published language list covers these targets.
+for code, name, native, iso3, locale, rtl in (
+    ("bn", "Bangla", "বাংলা", "ben", "bn-BD", False),
+    ("hi", "Hindi", "हिन्दी", "hin", "hi-IN", False),
+    ("id", "Indonesian", "Bahasa Indonesia", "ind", "id-ID", False),
+    ("it", "Italian", "Italiano", "ita", "it-IT", False),
+    ("ja", "Japanese", "日本語", "jpn", "ja-JP", False),
+    ("ko", "Korean", "한국어", "kor", "ko-KR", False),
+    ("ms", "Malay", "Bahasa Melayu", "msa", "ms-MY", False),
+    ("no", "Norwegian", "Norsk", "nor", "nb-NO", False),
+    ("fa", "Persian", "فارسی", "fas", "fa-IR", True),
+    ("ru", "Russian", "Русский", "rus", "ru-RU", False),
+    ("sw", "Swahili", "Kiswahili", "swa", "sw-TZ", False),
+    ("th", "Thai", "ไทย", "tha", "th-TH", False),
+    ("tr", "Turkish", "Türkçe", "tur", "tr-TR", False),
+):
+    LANGUAGES[code] = {"name": name, "native_name": native, "rtl": rtl, "iso3": iso3, "locale": locale,
+                       "voice_engines": ["higgs", "omnivoice"], "default_engine": "higgs"}
+
+# Boson's hosted Higgs 3 uses the same language coverage as local Higgs.
+for info in LANGUAGES.values():
+    if "higgs" in info["voice_engines"]:
+        info["voice_engines"].insert(1, "boson")
+
+DIRECTIONS = {f"ar-{code}": ("Arabic", info["name"]) for code, info in LANGUAGES.items() if code != "ar"}
 DIRECTIONS["en-ar"] = ("English", "Arabic")
 
 

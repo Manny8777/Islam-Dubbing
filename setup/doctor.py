@@ -62,7 +62,7 @@ def check(quick=False):
     llm, proof = s.get("llm_model", ""), s.get("proof_model") or s.get("llm_model", "")
     asr = s.get("whisper_model", "")
     engines = {(v or {}).get("engine") for v in (s.get("voices") or {}).values()}
-    local_llm = any(m and not (m.startswith("claude-") or m.startswith("gemini")) for m in (llm, proof))
+    local_llm = any(m and not (m.startswith("claude-") or m.startswith("gemini") or m.startswith("subscription:")) for m in (llm, proof))
 
     info = detect.detect()
     g = info["gpu"]
@@ -99,9 +99,14 @@ def check(quick=False):
     if s.get("enhance_voice", True):
         ok, d = imports(s.get("enhancer_python") or py_of(ENGINES / "enhance"), ["resemble_enhance"], quick)
         add("Resemble Enhance (voice clean-up)", ok, True, d)
-    if s.get("keep_background") or s.get("timeline_lanes", True):
+    if s.get("keep_background"):
+        ok, d = imports(s.get("mdx_python") or py_of(ENGINES / "mdx"), ["audio_separator.separator", "onnxruntime"], quick)
+        model = pathlib.Path(s.get("mdx_model_dir") or ENGINES / "mdx" / "models") / "UVR-MDX-NET-Inst_HQ_4.onnx"
+        add("MDX-Net background (CPU)", ok and model.is_file(), True,
+            d if not ok else "ready" if model.is_file() else "missing model: setup/install.py --only mdx")
+    if s.get("clean_audio") or s.get("clean_reference"):
         ok, d = imports(s.get("cleaner_python") or py_of(ENGINES / "cleaner"), ["demucs"], quick)
-        add("Demucs (background)", ok, False, d)
+        add("Demucs (source/reference cleaning)", ok, True, d)
 
     if "higgs" in engines:
         a = pathlib.Path(s.get("audiocpp_dir") or ENGINES / "audiocpp")
@@ -130,6 +135,13 @@ def check(quick=False):
     if any(m.startswith("gemini") for m in (llm, proof)):
         add("Google API key", have["google_api_key"], True,
             "set" if have["google_api_key"] else f"missing: {KEY_HELP['google_api_key'][1]}")
+    if any(m.startswith('subscription:') for m in (llm, proof)):
+        from dubber import subscriptions
+        connected = subscriptions.status()
+        for provider in ('gemini', 'chatgpt'):
+            if any((m == 'subscription:gemini' or m.startswith('subscription:gemini/')) if provider == 'gemini' else m.startswith('subscription:chatgpt/') for m in (llm, proof)):
+                ok = connected[provider]['connected']
+                add(provider.title()+' subscription', ok, True, 'connected' if ok else 'connect in Settings → Services')
     if "fish" in engines or asr.startswith("fish:"):
         add("Fish Audio API key", have["fish_api_key"], True,
             "set" if have["fish_api_key"] else f"missing: {KEY_HELP['fish_api_key'][1]}")

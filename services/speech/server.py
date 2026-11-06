@@ -31,12 +31,14 @@ for sp in site.getsitepackages():
             os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
 
 import base64
+import json
 import gc
 import io
 import re
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import numpy as np
@@ -54,10 +56,13 @@ def _sf_load(path, *a, **k):
 
 torchaudio.load = _sf_load
 
+import aligner
 import recognisers
+from model_runtime import ModelRuntime
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.datastructures import UploadFile
+from starlette.concurrency import run_in_threadpool
 
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 WHISPER_COMPUTE = os.environ.get("WHISPER_COMPUTE", "int8_float16")
@@ -65,7 +70,10 @@ IDLE_UNLOAD_S = int(os.environ.get("IDLE_UNLOAD_S", "600"))
 TOKEN = os.environ.get("WORKER_TOKEN", "")
 
 app = FastAPI(title="speech-worker", version="1.0")
-lock = threading.Lock()          # one GPU job at a time
+runtime = ModelRuntime()
+# Keep the former one-model policy on smaller cards; a 16 GB GPU has room for these three analysis models.
+PARALLEL_ANALYSIS = (torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory >= 14 * 2**30
+                     and os.environ.get("SPEECH_PARALLEL_ANALYSIS", "1") != "0")
 models = {"whisper": None, "silma": None, "kokoro": {}}
 last_used = {"t": time.time()}
 
@@ -123,6 +131,7 @@ def get_diarizer():
 
 def unload_all():
     recognisers.unload()
+    aligner.unload()
     models["diar"] = None
     models["whisper"] = None
     models["silma"] = None
@@ -135,13 +144,13 @@ def unload_all():
 def idle_reaper():
     while True:
         time.sleep(30)
-        loaded = models["whisper"] or models["silma"] or models["kokoro"] or models.get("diar")
-        if loaded and time.time() - last_used["t"] > IDLE_UNLOAD_S and lock.acquire(blocking=False):
-            try:
-                unload_all()
-                print(f"[idle] unloaded models after {IDLE_UNLOAD_S}s", flush=True)
-            finally:
-                lock.release()
+        loaded = (models["whisper"] or models["silma"] or models["kokoro"] or models.get("diar")
+                  or recognisers._state["runner"] or aligner.loaded())
+        if loaded and time.time() - last_used["t"] > IDLE_UNLOAD_S:
+            with runtime.exclusive(blocking=False) as acquired:
+                if acquired and time.time() - last_used["t"] > IDLE_UNLOAD_S:
+                    unload_all()
+                    print(f"[idle] unloaded models after {IDLE_UNLOAD_S}s", flush=True)
 
 
 threading.Thread(target=idle_reaper, daemon=True).start()
@@ -243,6 +252,49 @@ def srt(segments, vtt=False):
     return "\n".join(lines)
 
 
+def perform_asr(path, args):
+    queued = time.time()
+    name = args.get("model")
+    addon = recognisers.is_addon(name)
+    lane = ("addon" if addon else "whisper") if PARALLEL_ANALYSIS else "analysis"
+    with runtime.operation(lane):
+        last_used["t"] = time.time()
+        started = time.time()
+        with runtime.load_lock:
+            loading = time.monotonic()
+            if addon:
+                if not PARALLEL_ANALYSIS:
+                    models["whisper"] = None
+                was_loaded = recognisers._state["name"] == name
+                recognisers.get(name)
+            else:
+                if not PARALLEL_ANALYSIS:
+                    recognisers.unload()
+                requested = name if name and name != "whisper-1" else WHISPER_MODEL
+                was_loaded = models["whisper"] is not None and models["whisper"][0] == requested
+                get_whisper(name)
+            load_seconds = time.monotonic() - loading
+        inference = time.monotonic()
+        if addon:
+            result = recognisers.transcribe(path, name, args.get("language") or "ar",
+                                            cohere_batch_size=args.get("cohere_batch_size"),
+                                            vad=flag(args.get("vad_filter"), True))
+            result["model"] = name
+        else:
+            result = transcribe(path, language=args.get("language"), task=args.get("task", "transcribe"),
+                                word_timestamps=flag(args.get("word_timestamps"), True),
+                                vad=flag(args.get("vad_filter"), True), beam_size=int(args.get("beam_size", 5)),
+                                initial_prompt=args.get("initial_prompt") or args.get("prompt"), model_name=name)
+            result["model"] = models["whisper"][0]
+        finished = time.time()
+        result["processing_seconds"] = round(finished - queued, 2)
+        result["timings"] = {"started": started, "ended": finished, "warm": was_loaded,
+                             "load_seconds": round(load_seconds, 3),
+                             "inference_seconds": round(time.monotonic() - inference, 3)}
+        last_used["t"] = finished
+        return result
+
+
 async def run_asr(request: Request):
     check_token(request)
     args = await read_args(request)
@@ -250,28 +302,11 @@ async def run_asr(request: Request):
     if not data:
         raise HTTPException(400, "send the audio as multipart field 'file' (or 'audio'), or base64 in 'audio_b64'")
     path = to_tempfile(data, suffix=".audio")
-    t0 = time.time()
     try:
-        with lock:
-            last_used["t"] = time.time()
-            name = args.get("model")
-            if recognisers.is_addon(name):          # Cohere / NeMo / Seamless: transcribe on their own
-                models["whisper"] = None            # one recogniser in VRAM at a time
-                r = recognisers.transcribe(path, name, args.get("language") or "ar")
-                r["model"] = name
-            else:
-                recognisers.unload()
-                r = transcribe(path, language=args.get("language"), task=args.get("task", "transcribe"),
-                               word_timestamps=flag(args.get("word_timestamps"), True),
-                               vad=flag(args.get("vad_filter"), True), beam_size=int(args.get("beam_size", 5)),
-                               initial_prompt=args.get("initial_prompt") or args.get("prompt"),
-                               model_name=name)
-                r["model"] = models["whisper"][0] if models["whisper"] else WHISPER_MODEL
-            last_used["t"] = time.time()
+        result = await run_in_threadpool(perform_asr, path, args)
     finally:
         os.remove(path)
-    r["processing_seconds"] = round(time.time() - t0, 2)
-    return r, args
+    return result, args
 
 
 @app.post("/vad")
@@ -294,24 +329,18 @@ async def vad(request: Request):
     return {"regions": [[round(a, 3), round(b, 3)] for a, b in regions], "duration": round(len(audio) / recognisers.SR, 3)}
 
 
-@app.post("/diarize")
-async def diarize(request: Request):
-    """Who speaks when (Nemotron 3 Diarization). Field: file. Returns {"hop": seconds between frames, "probs":
-    [[activity 0-1 of each voice found, in order of first appearance] per frame], "segments": [[start, end, voice]]}."""
-    check_token(request)
-    args = await read_args(request)
-    data = await audio_bytes(args, "file", "audio")
-    if not data:
-        raise HTTPException(400, "missing 'file'")
-    path = to_tempfile(data)
-    try:
-        audio = recognisers.load_audio(path)
-    finally:
-        os.remove(path)
+def perform_diarize(path):
+    audio = recognisers.load_audio(path)
     t0 = time.time()
-    with lock:
+    with runtime.operation("diarize" if PARALLEL_ANALYSIS else "analysis"):
         last_used["t"] = time.time()
-        proc, net = get_diarizer()
+        started = time.time()
+        with runtime.load_lock:
+            loading = time.monotonic()
+            was_loaded = models.get("diar") is not None
+            proc, net = get_diarizer()
+            load_seconds = time.monotonic() - loading
+        inference = time.monotonic()
         rate = proc.feature_extractor.sampling_rate
         batch = proc(audio, sampling_rate=rate).to(net.device, dtype=net.dtype)
         with torch.inference_mode():
@@ -319,6 +348,9 @@ async def diarize(request: Request):
         spans = proc.extract_speaker_dict(logits, batch.attention_mask)[0]
         probs = logits[0].float()
         probs = (probs if float(probs.min()) >= 0 and float(probs.max()) <= 1 else probs.sigmoid()).cpu().numpy()
+        finished = time.time()
+        inference_seconds = time.monotonic() - inference
+        last_used["t"] = finished
     voices = sorted({int(s["Speaker"]) for s in spans})
     step = 4                                     # 10 ms frames, sent every 40 ms
     frame_s = len(audio) / recognisers.SR / max(1, probs.shape[0])
@@ -326,7 +358,61 @@ async def diarize(request: Request):
             "probs": [[round(float(x), 3) for x in row[voices]] for row in probs[::step]],
             "segments": [[round(float(s["Start"]), 3), round(float(s["End"]), 3), voices.index(int(s["Speaker"]))]
                          for s in spans],
-            "processing_seconds": round(time.time() - t0, 2)}
+            "processing_seconds": round(time.time() - t0, 2),
+            "timings": {"started": started, "ended": finished, "warm": was_loaded,
+                        "load_seconds": round(load_seconds, 3), "inference_seconds": round(inference_seconds, 3)}}
+
+
+@app.post("/diarize")
+async def diarize(request: Request):
+    check_token(request)
+    args = await read_args(request)
+    data = await audio_bytes(args, "file", "audio")
+    if not data:
+        raise HTTPException(400, "missing 'file'")
+    path = to_tempfile(data)
+    try:
+        return await run_in_threadpool(perform_diarize, path)
+    finally:
+        os.remove(path)
+
+
+def perform_analysis(path, args):
+    started = time.monotonic()
+    word_args = {"model": WHISPER_MODEL, "language": args.get("language") or "ar",
+                 "beam_size": 5, "vad_filter": "false", "word_timestamps": "true"}
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="speech-analysis") as pool:
+        primary = pool.submit(perform_asr, path, args)
+        words = pool.submit(perform_asr, path, word_args)
+        speakers = pool.submit(perform_diarize, path)
+        result = {"asr": primary.result(), "warnings": []}
+        for name, future in (("words", words), ("diarization", speakers)):
+            try:
+                result[name] = future.result()
+            except Exception as error:
+                # Preserve the existing speaker/timing fallback in the app.
+                result[name] = None
+                result["warnings"].append(f"{name}: {type(error).__name__}: {str(error)[:180]}")
+    result["wall_seconds"] = round(time.monotonic() - started, 3)
+    return result
+
+
+@app.post("/analyze")
+async def analyze(request: Request):
+    check_token(request)
+    if not PARALLEL_ANALYSIS:
+        raise HTTPException(409, "Parallel analysis is disabled on this worker; use the serial endpoints.")
+    args = await read_args(request)
+    if not recognisers.is_addon(args.get("model")):
+        raise HTTPException(400, "Parallel analysis requires an addon recognizer such as Cohere.")
+    data = await audio_bytes(args, "file", "audio")
+    if not data:
+        raise HTTPException(400, "missing 'file'")
+    path = to_tempfile(data)
+    try:
+        return await run_in_threadpool(perform_analysis, path, args)
+    finally:
+        os.remove(path)
 
 
 LANG_MODEL = os.environ.get("LANG_MODEL", "base")
@@ -367,6 +453,40 @@ async def lang(request: Request):
     return {"language": info.language, "probability": round(float(info.language_probability), 3), "text": text,
             "words": words,
             "arabic_share": round(arabic / (arabic + latin), 3) if arabic + latin else None}
+
+
+def perform_align(path, windows, language):
+    with runtime.operation("align"):
+        last_used["t"] = time.time()
+        started = time.monotonic()
+        with runtime.load_lock:
+            aligner.load(language)
+        words = aligner.align(recognisers.load_audio(path), windows, language)
+        last_used["t"] = time.time()
+        return {"words": words, "model": aligner.MODELS[language], "seconds": round(time.monotonic() - started, 2)}
+
+
+@app.post("/align")
+async def align(request: Request):
+    """Forced alignment (aligner.py). Fields: file (the audio), language (ar | en), windows: JSON
+    [{"start": s, "end": s, "words": [...]}, ...]. Returns {"words": [[[start, end, score] | null per word] per window]}."""
+    check_token(request)
+    args = await read_args(request)
+    data = await audio_bytes(args, "file", "audio")
+    if not data:
+        raise HTTPException(400, "missing 'file'")
+    language = args.get("language") or "ar"
+    if language not in aligner.MODELS:
+        raise HTTPException(400, f"no aligner for {language!r}")
+    try:
+        windows = json.loads(args.get("windows") or "[]")
+    except ValueError:
+        raise HTTPException(400, "'windows' must be JSON")
+    path = to_tempfile(data)
+    try:
+        return await run_in_threadpool(perform_align, path, windows, language)
+    finally:
+        os.remove(path)
 
 
 @app.post("/asr")
@@ -517,7 +637,7 @@ async def run_tts(request: Request, openai=False):
     ref_path = to_tempfile(ref_data) if ref_data else None
     t0 = time.time()
     try:
-        with lock:
+        with runtime.exclusive():
             last_used["t"] = time.time()
             if engine == "kokoro":
                 wav, sr = tts_kokoro(str(text), voice if voice and voice != "alloy" else None, speed)
@@ -553,18 +673,27 @@ def health():
         gpu = {"name": torch.cuda.get_device_name(0), "vram_free_mb": free // 2**20, "vram_total_mb": total // 2**20}
     return {"status": "ok", "gpu": gpu, "engines": ["silma", "kokoro"],
             "asr_model": WHISPER_MODEL, "asr_compute_type": WHISPER_COMPUTE, "asr_switchable": True,
-            "asr_addons": recognisers.available(),
+            "asr_addons": recognisers.available(), "aligner": aligner.languages(),
             "asr_loaded": models["whisper"][0] if models["whisper"] else None,
             "loaded": {"whisper": models["whisper"] is not None, "silma": models["silma"] is not None,
                        "kokoro": sorted(models["kokoro"])},
-            "idle_unload_seconds": IDLE_UNLOAD_S, "busy": lock.locked()}
+            "idle_unload_seconds": IDLE_UNLOAD_S, "busy": runtime.busy,
+            "parallel_analysis": PARALLEL_ANALYSIS, "cohere_batch_size": int(os.environ.get("COHERE_BATCH_SIZE", "4")),
+            "resident_asr": recognisers._state["name"], "diarizer_loaded": models.get("diar") is not None}
 
 
 @app.post("/unload")
 def unload(request: Request):
     check_token(request)
-    with lock:
-        unload_all()
+    with runtime.exclusive():
+        if flag(request.query_params.get("keep_whisper"), False):
+            recognisers.unload()
+            models["diar"] = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        else:
+            unload_all()
     return {"unloaded": True}
 
 

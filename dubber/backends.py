@@ -29,6 +29,16 @@ class SpeechWorker:
         r.raise_for_status()
         return r.json()
 
+    def align(self, audio_path, windows, language="ar"):
+        """Forced alignment (services/speech/aligner.py): for each window {"start", "end", "words"}, where each word
+        is said: [start, end, score] or None per word."""
+        import json
+        with open(audio_path, "rb") as f:
+            r = requests.post(f"{self.url}/align", data={"language": language, "windows": json.dumps(windows)},
+                              files={"file": f}, timeout=3600)
+        r.raise_for_status()
+        return r.json()["words"]
+
     def vad(self, audio_path, min_silence_ms=300):
         """Speech regions [[start, end], …] found in the audio itself; the gaps between them are pauses."""
         with open(audio_path, "rb") as f:
@@ -43,6 +53,15 @@ class SpeechWorker:
             r = requests.post(f"{self.url}/diarize", files={"file": f}, timeout=3600)
         r.raise_for_status()
         return r.json()
+
+    def analyze(self, audio_path, model, language="ar", beam_size=5, vad=True, prompt=""):
+        """Cohere transcript, Whisper word times and Nemotron activity from one shared audio upload."""
+        data = {"model": model, "language": language, "beam_size": beam_size,
+                "vad_filter": str(vad).lower(), "initial_prompt": prompt}
+        with open(audio_path, "rb") as audio:
+            response = requests.post(f"{self.url}/analyze", data=data, files={"file": audio}, timeout=3600)
+        response.raise_for_status()
+        return response.json()
 
     def language(self, audio_path):
         """(language code, probability, share of Arabic letters heard) from the engine's small CPU Whisper (/lang),
@@ -123,8 +142,13 @@ class ChatLLM:
     @classmethod
     def for_settings(cls, s):
         from . import engines         # the app's own llama-swap starts on first use (setup/install.py installs it)
-        engines.ensure_llm(s)
+        if not all(cls.is_cloud(m) for m in (s.llm_model, s.proof_model or s.llm_model)):
+            engines.ensure_llm(s)
         return cls(s.llm_url, s.llm_api_key, s.google_api_key, s.anthropic_api_key)
+
+    @staticmethod
+    def is_cloud(model):
+        return ChatLLM.is_google(model) or ChatLLM.is_claude(model) or (model or '').startswith('subscription:')
 
     @staticmethod
     def is_google(model):
@@ -162,15 +186,17 @@ class ChatLLM:
         return text
 
     def models(self):
+        from . import subscriptions
+        connected = subscriptions.catalog()
         try:
             r = requests.get(f"{self.url}/models", headers=self.headers, timeout=10)
             r.raise_for_status()
             local = [m["id"] for m in r.json().get("data", [])]
         except requests.RequestException:
-            if not (self.google_key or self.anthropic_key):
+            if not (self.google_key or self.anthropic_key or connected):
                 raise
             local = []
-        return local + self.google_models() + (CLAUDE_MODELS if self.anthropic_key else [])
+        return local + self.google_models() + (CLAUDE_MODELS if self.anthropic_key else []) + list(connected)
 
     def google_models(self):
         if not self.google_key:
@@ -190,6 +216,9 @@ class ChatLLM:
         return ids
 
     def chat(self, model, system, user, temperature=None, max_tokens=8000):
+        if (model or '').startswith('subscription:'):
+            from . import subscriptions
+            return subscriptions.chat(model, system, user)
         if self.is_claude(model):
             return self._claude(model, system, user, max_tokens)
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]

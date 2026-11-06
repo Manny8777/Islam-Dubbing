@@ -43,3 +43,8 @@ dist/
 bench/results/
 bench/work/
 services/speech/start.ps1
+.deendub-publish.*.tmp
+
+# local film experiments and installed frontend dependencies
+/motion-graphics/
+node_modules/

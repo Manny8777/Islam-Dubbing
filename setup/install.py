@@ -186,11 +186,24 @@ def enhance(a):
 
 
 def cleaner(a):
-    step("Demucs (separates the background music and room sound)")
+    step("Demucs (optional source and voice-reference cleaning)")
     py = make_venv(ENGINES / "cleaner")
     if not has_module(py, "torch"):
         torch(py, a.torch)
     pip(py, "-r", ROOT / "setup" / "requirements" / "cleaner.txt")
+
+
+def mdx(a):
+    step("MDX-Net Inst HQ 4 (same background separator as deendub.com, CPU)")
+    py = make_venv(ENGINES / "mdx")
+    if not has_module(py, "torch"):
+        pip(py, "torch==2.15.0", "torchaudio==2.15.0", "torchvision==0.29.2",
+            "--index-url", "https://download.pytorch.org/whl/cpu")
+    pip(py, "-r", ROOT / "setup" / "requirements" / "mdx.txt")
+    if not a.skip_models:
+        run([py, "-c", "import sys; from audio_separator.separator import Separator; "
+             "s=Separator(model_file_dir=sys.argv[1], output_single_stem='Instrumental'); "
+             "s.download_model_and_data('UVR-MDX-NET-Inst_HQ_4.onnx')", ENGINES / "mdx" / "models"])
 
 
 def cudart(into):
@@ -297,7 +310,8 @@ def settings(a, profile):
             + ". Paste it in the app: Settings -> Services.")
 
 
-COMPONENTS = {"speech": speech, "chatterbox": chatterbox, "enhance": enhance, "cleaner": cleaner, "higgs": higgs, "llm": llm}
+COMPONENTS = {"speech": speech, "chatterbox": chatterbox, "enhance": enhance, "cleaner": cleaner,
+              "mdx": mdx, "higgs": higgs, "llm": llm}
 
 
 def main():

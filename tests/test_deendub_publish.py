@@ -164,6 +164,27 @@ class ReplacementRemote(FakeRemote):
         return result
 
 
+class SubmissionRemote(FakeRemote):
+    def __init__(self):
+        super().__init__()
+        self.submitted = False
+        self.decision = "review"
+
+    def call(self, method, path, body=None, data=None, headers=None):
+        if path == "/api/studio/me":
+            return {"user": {"id": "contributor", "email": "user@example.com"}, "scope": "submit-for-review"}
+        if path == "/api/studio/dubs/dub-1" and method == "GET":
+            return {"id": "dub-1", "status": self.decision}
+        if path.endswith("/publish"):
+            self.calls.append((method, path, body))
+            self.submitted = True
+            return {"id": "dub-1", "status": "review", "submitted_at": "2026-10-31 10:00:00"}
+        result = super().call(method, path, body, data, headers)
+        if path == "/api/admin/imports" and self.submitted:
+            result["dub"].update(status=self.decision, submitted_at="2026-10-31 10:00:00", community_submission=True)
+        return result
+
+
 class PublisherTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -212,6 +233,64 @@ class PublisherTests(unittest.TestCase):
         self.job_data["tracks"] = {"ar-fr": {
             "outputs": ["output/fr/dubbed_burned.mp4", "output/fr/subs_fr.srt"],
             "share": {"title": "Titre français", "description": "Description française"}, "stage": "done"}}
+
+    def test_submission_connection_is_verified_persisted_privately_and_never_returned(self):
+        token = "dd_studio_" + "a" * 64
+        self.publisher.remote_factory = SubmissionRemote()
+        result = self.publisher.connect(token)
+        self.assertEqual(result["mode"], "submission")
+        self.assertEqual(result["account"], "user@example.com")
+        self.assertNotIn(token, json.dumps(result))
+        self.assertNotIn(token, json.dumps(self.publisher.status("test-job")))
+        self.assertEqual(self.publisher._token(), token)
+        restarted = deendub.Publisher(self.root, self.workspace)
+        self.assertEqual(restarted._token(), token)
+        with self.assertRaises(deendub.PublishError):
+            self.publisher.connect("an-admin-key")
+
+    def test_submission_waits_for_review_and_retry_does_not_reupload_locked_media(self):
+        token = "dd_studio_" + "a" * 64
+        remote = SubmissionRemote()
+        self.publisher.remote_factory = remote
+        self.publisher.connect(token)
+        result = self.run_publish()
+        self.assertEqual(result["state"], "submitted")
+        self.assertFalse(remote.published)
+        self.assertTrue(remote.source_done and remote.video_done and remote.thumb_done)
+        uploads = dict(remote.uploads)
+        count = len(remote.calls)
+        result = self.run_publish()
+        self.assertEqual(result["state"], "submitted")
+        self.assertEqual(remote.uploads, uploads)
+        self.assertFalse(any(path.endswith(("/publish", "/details", "/source")) for _, path, _ in remote.calls[count:]))
+        remote.decision = "done"
+        state = self.publisher._read("test-job")
+        self.publisher._save("test-job", state, checked_at=0)
+        self.assertEqual(self.publisher.status("test-job")["state"], "published")
+
+    def test_submission_rejection_is_reported_without_becoming_public(self):
+        remote = SubmissionRemote()
+        self.publisher.remote_factory = remote
+        self.publisher.connect("dd_studio_" + "b" * 64)
+        self.assertEqual(self.run_publish()["state"], "submitted")
+        remote.decision = "rejected"
+        self.publisher._save("test-job", self.publisher._read("test-job"), checked_at=0)
+        self.assertEqual(self.publisher.status("test-job")["state"], "rejected")
+        self.assertFalse(remote.published)
+
+    def test_submission_bearer_uses_only_submission_routes(self):
+        class Response:
+            status_code = 200
+            def json(self): return {}
+            def close(self): pass
+        class Session:
+            def __init__(self): self.urls = []
+            def request(self, method, url, **kwargs): self.urls.append(url); return Response()
+        session = Session()
+        remote = deendub.Remote("dd_studio_" + "c" * 64, session)
+        for path in ("/api/admin/imports", "/api/admin/imports/id/source", "/api/dubs/id/upload", "/api/admin/dubs/id/publish"):
+            remote.call("POST", path, {})
+        self.assertTrue(all(url.startswith("https://deendub.com/api/studio/") for url in session.urls))
 
     def test_batch_publishes_distinct_tracks_with_shared_raw_identity_without_switching_job(self):
         self.add_french()

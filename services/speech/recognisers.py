@@ -50,13 +50,28 @@ class Cohere:
 
     @torch.inference_mode()
     def text(self, clip, language):
-        inputs = self.proc(clip, sampling_rate=SR, return_tensors="pt", language=language or "ar")
+        return self.batch([clip], language)[0]
+
+    @torch.inference_mode()
+    def batch(self, clips, language, batch_size=None):
+        """Same VAD cuts and greedy decoding, overlapped in small GPU batches."""
+        size = max(1, min(8, int(batch_size or os.environ.get("COHERE_BATCH_SIZE", "4")))) if DEVICE == "cuda" else 1
+        texts = []
+        for start in range(0, len(clips), size):
+            texts.extend(self._batch(clips[start:start + size], language))
+        return texts
+
+    def _batch(self, clips, language):
+        inputs = self.proc(clips, sampling_rate=SR, return_tensors="pt", language=language or "ar")
         idx = inputs.pop("audio_chunk_index", None)
         inputs = inputs.to(self.model.device, dtype=self.model.dtype)
         ids = self.model.generate(**inputs, max_new_tokens=256)
         kw = {"audio_chunk_index": idx, "language": language or "ar"} if idx is not None else {}
         t = self.proc.decode(ids, skip_special_tokens=True, **kw)
-        return (t[0] if isinstance(t, list) else t).strip()
+        out = t if isinstance(t, list) else [t]
+        if len(out) != len(clips):
+            raise RuntimeError("Cohere batch returned a different number of transcripts than audio cuts.")
+        return [text.strip() for text in out]
 
 
 class Seamless:
@@ -201,20 +216,26 @@ def unload():
             torch.cuda.empty_cache()
 
 
-def transcribe(path, name, language="ar"):
+def transcribe(path, name, language="ar", cohere_batch_size=None, vad=True):
     """Same output shape as the Whisper path: {"text", "language", "duration", "segments": [...]} (no word timings)."""
     audio = load_audio(path)
     runner = get(name)
     segs = []
+    # Recovery crops are already confirmed speech. Running the same VAD again
+    # can discard the very voice the caller is trying to recover.
+    spans = vad_chunks(audio) if vad else [(s / SR, min(s + 12 * SR, len(audio)) / SR)
+                                          for s in range(0, len(audio), 12 * SR)]
     if hasattr(runner, "batch"):         # e.g. Audar: one call for every chunk
-        spans = [(s, e) for s, e in vad_chunks(audio) if int(e * SR) - int(s * SR) >= SR // 5]
-        texts = runner.batch([audio[int(s * SR): int(e * SR)] for s, e in spans], language) if spans else []
+        spans = [(s, e) for s, e in spans if int(e * SR) - int(s * SR) >= SR // 5]
+        clips = [audio[int(s * SR): int(e * SR)] for s, e in spans]
+        texts = (runner.batch(clips, language, batch_size=cohere_batch_size) if isinstance(runner, Cohere)
+                 else runner.batch(clips, language)) if spans else []
         segs = [{"start": round(s, 3), "end": round(e, 3), "text": t} for (s, e), t in zip(spans, texts) if t]
         for i, x in enumerate(segs):
             x["id"] = i
         return {"text": " ".join(x["text"] for x in segs), "language": language, "language_probability": 1.0,
                 "duration": round(len(audio) / SR, 3), "segments": segs}
-    for start, end in vad_chunks(audio):
+    for start, end in spans:
         clip = audio[int(start * SR): int(end * SR)]
         if len(clip) < SR // 5:
             continue

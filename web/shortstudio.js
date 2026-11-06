@@ -1,5 +1,5 @@
 /* Short studio: cut a part of the finished video into a short, like a small video editor. A source monitor (drag
-   the lime frame, scroll to zoom), a live preview of the short in its shape, and a timeline with thumbnails, the
+   the gold frame, scroll to zoom), a live preview of the short in its shape, and a timeline with thumbnails, the
    waveform, In / Out handles, a playhead and zoom points (diamonds). Nothing is typed. "Make short" sends the
    selection to POST /api/jobs/{id}/shorts, which makes the short as a project of its own.
    Uses app.js's globals ($, $$, esc, api, act, toast, enc, state, runCfg, renderProgress, schedulePoll). */
@@ -200,7 +200,7 @@ function ssDraw() {
   }
   g.globalAlpha = 1;
   // zoom row: the zoom level as a line, the points as diamonds
-  g.strokeStyle = "#c5fa14"; g.lineWidth = 1.5; g.beginPath();
+  g.strokeStyle = "#d3b36f"; g.lineWidth = 1.5; g.beginPath();
   const zy = z => yZ + R.zoom - 6 - (z - 1) / 2 * (R.zoom - 12);
   const xs = Math.max(0, ssX(d.start)), xe = Math.min(W, ssX(d.end));
   for (let x = xs; x <= xe; x += 2) { const y = zy(ssValues(d, ssT(x) - d.start).zoom); x === xs ? g.moveTo(x, y) : g.lineTo(x, y); }
@@ -208,7 +208,7 @@ function ssDraw() {
   d.keys.forEach((k, i) => {
     const x = ssX(d.start + k.t), y = yZ + R.zoom / 2; if (x < -8 || x > W + 8) return;
     g.save(); g.translate(x, y); g.rotate(Math.PI / 4);
-    g.fillStyle = SS.sel === i ? "#ffffff" : "#c5fa14"; g.strokeStyle = "#0a0c14"; g.lineWidth = 1.5;
+    g.fillStyle = SS.sel === i ? "#ffffff" : "#d3b36f"; g.strokeStyle = "#0a0c14"; g.lineWidth = 1.5;
     g.fillRect(-6, -6, 12, 12); g.strokeRect(-6, -6, 12, 12); g.restore();
   });
   // the short: dim outside, yellow handles
@@ -248,7 +248,7 @@ function ssLoop() {
   if (v && v.videoWidth) {
     if (SS.playSel && v.currentTime >= d.end) { v.pause(); SS.playSel = false; }
     const rel = v.currentTime - d.start, crop = ssCrop(d, v.videoWidth, v.videoHeight, rel);
-    // source: the lime frame over the picture
+    // source: the gold frame over the picture
     const box = $("#ssSrc"), W = box.clientWidth, H = box.clientHeight, k = Math.min(W / v.videoWidth, H / v.videoHeight);
     const ox = (W - v.videoWidth * k) / 2, oy = (H - v.videoHeight * k) / 2, f = $("#ssFrame");
     Object.assign(f.style, { left: `${ox + crop.x * k}px`, top: `${oy + crop.y * k}px`, width: `${crop.w * k}px`, height: `${crop.h * k}px` });

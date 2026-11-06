@@ -26,9 +26,10 @@ from functools import wraps
 import uvicorn
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from dubber.media_response import PreviewFileResponse
 from fastapi.staticfiles import StaticFiles
 
-from dubber import checks, deendub, engines, pipeline, render, runs, shorts, system, timeline, tracks
+from dubber import checks, deendub, engines, nasheeds, pipeline, render, runs, shorts, system, timeline, tracks
 from dubber.backends import ChatLLM, SpeechWorker
 from dubber.config import ROOT, VOICE_ENGINES, WORKSPACE, Settings
 from dubber.pipeline import Job
@@ -43,7 +44,10 @@ KOKORO_VOICES = [
 CRITICAL = ("NEGATION", "إياك", "negation but the Arabic", "second model has", "Whisper passes differ", "term «",
             "Possible mishearing")
 
+from dubber import settle  # noqa: E402
+
 app = FastAPI(title="Islamic Talk Dubbing")
+PLEDGE_LAUNCH = uuid.uuid4().hex  # one acknowledgement per browser and running app instance
 gpu = threading.Lock()          # one GPU-heavy thing at a time
 deendub_publisher = deendub.Publisher(ROOT, WORKSPACE)
 
@@ -189,6 +193,8 @@ def severity(warnings):
 
 
 def thumb(job: Job):
+    if render.audio_only(job):
+        return None
     t = job.dir / "thumb.jpg"
     if not t.exists():
         try:
@@ -201,9 +207,10 @@ def thumb(job: Job):
 
 def job_summary(job: Job):
     units = job.units
-    sev = [severity(u.get("warnings", [])) for u in units]
+    sev = [severity(settle.open_warnings(u)) for u in units]
     t = tasks.get(job.dir.name)
     return {"id": job.dir.name, "name": job.data.get("original_name"), "created": job.data.get("created"),
+            "media_type": "audio" if render.audio_only(job) else "video",
             "stage": job.data.get("stage"), "duration": job.data.get("duration"), "lines": len(units),
             "crit": sev.count("crit"), "warn": sev.count("warn"), "thumb": thumb(job),
             "task": t.view() if t else None, "outputs": job.data.get("outputs", []),
@@ -216,11 +223,16 @@ def job_full(job: Job):
     s = Settings.load()
     d.update({
         "source": f"/files/{job.dir.name}/{job.data['source']}" if job.data.get("source") else None, "source_url": job.data.get("source_url"),
+        "background_source": (f"/files/{job.dir.name}/{job.data['background_source']}" if job.data.get("background_source") else None),
+        "background_name": job.data.get("background_name"),
         "translation_model": job.data.get("translation_model"), "second_model": job.data.get("second_model"),
         "caption_box": job.data.get("caption_box"), "cover": job.data.get("cover", s.cover_caption_box),
         "active_run": job.data.get("active_run"), "panel_config": job.data.get("panel_config"),
         "steps": job.data.get("steps") or {}, "asr_model": job.data.get("asr_model"), "share": job.data.get("share"),
         "publish_languages": deendub.publish_languages(job.dir, job.data, WORKSPACE),
+        "ready_languages": [direction for direction, data in deendub.language_snapshots(job.data).items()
+                            if any(pathlib.Path(rel).suffix.lower() in {".mp4", ".wav", ".mp3"}
+                                   and (job.dir / rel).is_file() for rel in data.get("outputs") or [])],
         "short_of": job.data.get("short_of"),
         "caption_tracks": ({k: bool(pipeline.caption_file(job, k)) for k in pipeline.CAPTION_KINDS}
                            if "caption_tracks" in job.data else None),
@@ -232,14 +244,19 @@ def job_full(job: Job):
         "outputs": [{"path": p, "url": f"/files/{job.dir.name}/{p.replace(chr(92), '/')}", "name": pathlib.PureWindowsPath(p).name,
                      "full_path": str((job.dir / p).resolve())}
                     for p in job.data.get("outputs", [])],
+        "final": [{"path": f.relative_to(job.dir).as_posix(), "name": f.name, "full_path": str(f.resolve()),
+                   "language": render.iso3_name(f.stem),
+                   "url": f"/files/{job.dir.name}/{f.relative_to(job.dir).as_posix()}"} for f in render.final_files(job)],
+        "final_dir": str((job.dir / render.FINAL_DIR).resolve()),
         "units": [{
             "id": u["id"], "start": u["start"], "end": u["end"], "speaker": u["speaker"], "ar": u["ar"],
             "ar_asr": u.get("ar_asr", ""), "en": u["en"], "en_alt": u.get("en_alt", ""),
             "ar_in": u.get("ar_in") or u.get("ar_asr", ""), "proof_note": u.get("proof_note", ""),
             "ar_translated": u.get("ar_translated"), "asr_diff": u.get("asr_diff") or [],
-            "en_before_shorten": u.get("en_before_shorten"), "warnings": u.get("warnings", []),
+            "en_before_shorten": u.get("en_before_shorten"), "warnings": settle.shown_warnings(u),
+            "settle_note": settle.note(u),
             "ar_auto": u.get("ar_auto") if (u.get("ar_auto") or {}).get("changed") else None, "en_auto": u.get("en_auto"),
-            "severity": severity(u.get("warnings", [])),
+            "severity": severity(settle.open_warnings(u)),
             "suggest": [x for x in u.get("ar_suggest", []) if x["heard"] in u["ar"]],
             "splittable": len(u.get("segs") or []) > 1,
             "tts": (f"/files/{job.dir.name}/{u['tts']['wav'].replace(chr(92), '/')}" if u.get("tts") else None),
@@ -335,10 +352,21 @@ def setup_ollama_pull(body: dict = Body(...)):
     return enqueue("_setup", "setup", [("pull", f"Download {name}"), ("use", "Switch translation to it")], run).view()
 
 
+@app.get("/api/languages")
+def language_catalog():
+    from dubber.languages import direction_info
+    return {d: direction_info(d) for d in pipeline.DIRECTIONS}
+
+
 @app.get("/api/settings")
 def get_settings():
     s = Settings.load()
     d = asdict(s)
+    from dubber.boson import api_key
+    d["boson_configured"] = bool(api_key(s))
+    d["boson_api_key"] = ""  # keep the saved credential on the server, including in browser drafts
+    from dubber import subscriptions
+    d["subscriptions"] = subscriptions.status()
     d["glossary"] = checks.GLOSSARY_FILE.read_text(encoding="utf-8")
     d["default_prompts"] = {"translation_prompt": pipeline.PROMPT, "proof_prompt": pipeline.PROOF_PROMPT}
     return d
@@ -347,6 +375,12 @@ def get_settings():
 @app.put("/api/settings")
 def put_settings(data: dict = Body(...)):
     s = Settings.load()
+    if data.pop("boson_clear_key", False):
+        s.boson_api_key = ""
+    if "boson_api_key" in data:
+        key = str(data.pop("boson_api_key") or "").strip()
+        if key:
+            s.boson_api_key = key
     if "glossary" in data:
         try:
             checks.load_glossary(data["glossary"])
@@ -376,9 +410,49 @@ def put_settings(data: dict = Body(...)):
 def models():
     s = Settings.load()
     try:
-        return {"models": ChatLLM.for_settings(s).models()}
+        from dubber import subscriptions
+        return {"models": ChatLLM.for_settings(s).models(), "labels": subscriptions.catalog()}
     except Exception as e:  # noqa: BLE001
         return {"models": [], "error": str(e)}
+
+
+def subscription_local_request(request):
+    import ipaddress
+    try:
+        local = ipaddress.ip_address(request.client.host).is_loopback
+    except (ValueError, AttributeError):
+        local = False
+    if not local:
+        raise HTTPException(403, 'Manage subscription connections from this computer at http://127.0.0.1:7860.')
+
+
+@app.get('/api/subscriptions')
+def subscription_status(request: Request):
+    subscription_local_request(request)
+    from dubber import subscriptions
+    return subscriptions.status()
+
+
+@app.post('/api/subscriptions/{provider}/{action}')
+def subscription_action(provider: str, action: str, request: Request, body: dict = Body(default={})):
+    subscription_local_request(request)
+    from dubber import subscriptions
+    account = body.get('account_id')
+    operations = {('chatgpt','connect'):lambda:subscriptions.chatgpt.start(account),
+                  ('chatgpt','select'):lambda:subscriptions.chatgpt.select(account),
+                  ('chatgpt','disconnect'):lambda:subscriptions.chatgpt.disconnect(account),
+                  ('gemini','install'):subscriptions.gemini.install,
+                  ('gemini','connect'):subscriptions.gemini.start_login,
+                  ('gemini','check'):subscriptions.gemini.check,
+                  ('gemini','disconnect'):subscriptions.gemini.disconnect}
+    operation = operations.get((provider, action))
+    if operation is None:
+        raise HTTPException(404, 'Unknown subscription action.')
+    try:
+        operation()
+        return subscriptions.status()
+    except (ValueError, RuntimeError) as error:
+        raise HTTPException(400, str(error)) from None
 
 
 @app.get("/api/voices")
@@ -424,8 +498,12 @@ def list_jobs():
 
 
 @app.post("/api/jobs")
-async def create_job(file: UploadFile = File(...), direction: str = Form("ar-en")):
+async def create_job(file: UploadFile = File(...), direction: str = Form("ar-en"), background: UploadFile | None = File(None)):
     suffix = pathlib.Path(file.filename or "video.mp4").suffix.lower() or ".mp4"
+    if suffix == ".wav" and background is None:
+        raise HTTPException(400, "Choose both the Vocal WAV and Background WAV files.")
+    if background is not None and (suffix != ".wav" or pathlib.Path(background.filename or "").suffix.lower() != ".wav"):
+        raise HTTPException(400, "WAV mode needs two WAV files: Vocal and Background.")
     tmp_dir = WORKSPACE / "_uploads"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", pathlib.Path(file.filename or "video").stem)[:40] or "video"
@@ -436,6 +514,12 @@ async def create_job(file: UploadFile = File(...), direction: str = Form("ar-en"
     job = Job.create(tmp)
     job.data["original_name"] = file.filename
     job.data["direction"] = direction if direction in pipeline.DIRECTIONS else "ar-en"
+    if background is not None:
+        with job.path("background.wav").open("wb") as target:
+            while chunk := await background.read(1 << 20):
+                target.write(chunk)
+        job.data["background_source"] = "background.wav"
+        job.data["background_name"] = background.filename
     tmp.unlink(missing_ok=True)
     box = initial_caption_box(job)
     job.data["stage"] = "queued"
@@ -500,6 +584,9 @@ def _download(job_id, url, t: Task):
         # Audio: the speaker's original track. YouTube adds AI-dubbed tracks (English "dubbed-auto") and on some
         # formats one of those is the default.
         "-f", "bv*+ba[format_note*=original]/bv*+ba/b", "-S", "res,fps,hdr:SDR", "--merge-output-format", "mp4",
+        # X serves HLS in ~2.6 s pieces and throttles each connection (~70 KB/s): one piece at a time, a 6-minute
+        # 1080p video took over half an hour. Several pieces at once; plain (non-fragmented) downloads are unaffected.
+        "--concurrent-fragments", "8",
         "-o", str(job.dir / "source.%(ext)s"),
         "--print", "before_dl:TITLE %(title)s", "--print", "after_move:FILE %(filepath)s", url]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
@@ -645,6 +732,9 @@ def initial_caption_box(job):
     """A new video starts from the last choices made on the Output tab: the cover on or off as last applied, and the
     last subtitle position (Settings caption_frac). With the cover on, burned-in captions found in this video are
     covered instead (the box goes over them)."""
+    if render.audio_only(job):
+        job.data["caption_box"], job.data["cover"] = None, False
+        return None
     s = Settings.load()
     box = render.detect_caption_box(job.source) if s.cover_caption_box else None
     job.data["caption_box"], job.data["cover"] = (list(box) if box else None), bool(s.cover_caption_box)
@@ -764,7 +854,8 @@ def reveal(job_id: str, body: dict = Body(...)):
     """Open the folder of one of the job's output files in Explorer, with the file selected."""
     job = get_job(job_id)
     rel = str(body.get("path", ""))
-    if rel not in job.data.get("outputs", []):
+    final = [f.relative_to(job.dir).as_posix() for f in render.final_files(job)]
+    if rel not in job.data.get("outputs", []) and rel not in final:
         raise HTTPException(400, "unknown output file")
     f = (job.dir / rel).resolve()
     if os.name == "nt":
@@ -772,6 +863,15 @@ def reveal(job_id: str, body: dict = Body(...)):
     else:
         subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(f.parent)])
     return {"ok": True}
+
+
+@app.put("/api/deendub/connection")
+def connect_deendub(request: Request, body: dict = Body(...)):
+    try:
+        deendub.require_local_request(request.headers.get("host"), request.headers.get("origin"), request.client.host if request.client else None)
+        return deendub_publisher.connect(body.get("key"))
+    except deendub.PublishError as exc:
+        raise HTTPException(exc.status, str(exc))
 
 
 @app.get("/api/jobs/{job_id}/publish-deendub")
@@ -1116,19 +1216,22 @@ STEPS = pipeline.STEPS                       # transcribe, proofread, translate,
 
 @preserve_publishing_output
 def start_run(job_id, kind, overrides=None, download_url=None, through=None):
-    """kind: one step (transcribe / proofread / translate / voice), "full" (all four) or "render".
+    """kind: one step (transcribe / proofread / translate / voice), "full" (all four), "render", or "captions"
+    (burn the captions again on the last video, its sound kept as it is).
     through: the last step to run (default: the step itself, or every step for "full")."""
-    if kind not in STEPS + ["full", "render"]:
+    if kind not in STEPS + ["full", "render", "captions"]:
         raise HTTPException(400, "unknown run kind")
     job = get_job(job_id)
     t = tasks.get(job_id)
     if t and t.state in ("queued", "running"):
         raise HTTPException(409, "This job is already running; wait for it or cancel it first.")
-    if kind in ("proofread", "translate", "voice", "render") and not job.units:
+    if kind in ("proofread", "translate", "voice", "render", "captions") and not job.units:
         raise HTTPException(400, "Transcribe this video first (step 1).")
     first = "transcribe" if kind == "full" else kind
     last = through or ("voice" if kind == "full" else kind)
-    steps = [] if kind == "render" else STEPS[STEPS.index(first): STEPS.index(last) + 1]
+    if kind == "captions" and not render.last_video(job):
+        raise HTTPException(400, "There is no finished video yet: create the video first.")
+    steps = [] if kind in ("render", "captions") else STEPS[STEPS.index(first): STEPS.index(last) + 1]
     if "voice" in steps and "translate" not in steps and not any((u.get("en") or "").strip() for u in job.units):
         raise HTTPException(400, "This language has no translation yet: run step 3, Translate, first.")
     if kind == "render" and not any(u.get("tts") for u in job.units):
@@ -1186,6 +1289,15 @@ def start_run(job_id, kind, overrides=None, download_url=None, through=None):
                 j.data["outputs"] = [p.relative_to(j.dir).as_posix() for p in outs]
                 j.data["stage"] = "done"
                 j.save()
+            elif kind == "captions":
+                t.on_stage("render")
+                # the lines the last render captioned; a render older than this feature places them again
+                units, duration, tail = render.caption_inputs(j) or pipeline.build_track(j, s)
+                outs = render.recaption(j, s, units, duration, tail)
+                j = get_job(job_id)
+                j.data["outputs"] = [p.relative_to(j.dir).as_posix() for p in outs]
+                j.data["stage"] = "done"
+                j.save()
             elif pause:
                 set_stage(j, "review")
                 t.say(f"Done: check step {STEPS.index(steps[-1]) + 1}, then run the next step.")
@@ -1211,6 +1323,8 @@ def start_run(job_id, kind, overrides=None, download_url=None, through=None):
         stages += pipeline.DUB_STAGES
     if kind == "render":
         stages = pipeline.DUB_STAGES[1:]
+    if kind == "captions":
+        stages = [("render", "Burn captions")]
     if download_url:
         stages = [("download", "Download video")] + stages
     return enqueue(job_id, kind, stages, run).view()
@@ -1563,6 +1677,19 @@ def delete_run(job_id: str, rid: int):
     return job_full(job)
 
 
+@app.post("/api/nasheeds")
+def upload_nasheed(file: UploadFile = File(...)):
+    try:
+        name = nasheeds.save_track(file.file, file.filename, render.NASHEEDS)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(503, str(error)) from error
+    finally:
+        file.file.close()
+    return {"name": name, "nasheeds": render.nasheed_beds()}
+
+
 @app.get("/api/nasheeds/{name}")
 def nasheed_file(name: str):
     """One background nasheed, to preview it next to its name in the Output settings."""
@@ -1574,6 +1701,7 @@ def nasheed_file(name: str):
 @app.get("/api/run-options")
 def run_options():
     s = Settings.load()
+    from dubber import subscriptions
     try:
         llms = ChatLLM.for_settings(s).models()
     except Exception:  # noqa: BLE001
@@ -1596,8 +1724,9 @@ def run_options():
     if engines.fish_key(s):
         whisper.append({"id": "fish:transcribe-1-pro", "label": "Fish Audio transcribe-1-pro · paid API, $0.36 / audio hour"})
     return {"whisper": whisper, "whisper_switchable": bool(h.get("asr_switchable")), "llm": llms,
+            "llm_labels": subscriptions.catalog(),
             "nasheeds": render.nasheed_beds(),
-            "voices": [{"id": v, "label": label} for v, label in KOKORO_VOICES], "tts_engines": [e for e in VOICE_ENGINES if engines.sidecar_installed(e, s)] or list(VOICE_ENGINES),
+            "voices": [{"id": v, "label": label} for v, label in KOKORO_VOICES], "tts_engines": [e for e in VOICE_ENGINES if engines.sidecar_installed(e, s)] or [e for e in VOICE_ENGINES if e != "boson"],
             "defaults": runs.config_of(s),
             "last_panel": json.loads(LAST_PANEL.read_text(encoding="utf-8")) if LAST_PANEL.exists() else None}
 
@@ -1624,14 +1753,14 @@ def files(job_id: str, path: str):
     f = (base / path).resolve()
     if base not in f.parents or not f.is_file():
         raise HTTPException(404, "not found")
-    return FileResponse(f)
+    return PreviewFileResponse(f)
 
 
 @app.get("/")
 def index():
     # Version the asset URLs by file time so browsers always pick up a new app.js / app.css.
-    v = int(max((STATIC / f).stat().st_mtime for f in ("app.js", "app.css", "timeline.js", "shortstudio.js")))
-    html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{v}}", str(v))
+    v = int(max((STATIC / f).stat().st_mtime for f in ("app.js", "app.css", "i18n.js", "index.html", "timeline.js", "shortstudio.js")))
+    html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{v}}", str(v)).replace("{{pledge_launch}}", PLEDGE_LAUNCH)
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 

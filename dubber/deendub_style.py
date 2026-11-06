@@ -15,6 +15,7 @@ FONTS = ["C:/Windows/Fonts/segoeuib.ttf", "/System/Library/Fonts/SFNS.ttf",
          "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]     # system-ui bold, as the site uses
 BOX = (10, 12, 20, round(0.72 * 255))
 TEXT = (0xfb, 0xfa, 0xf6, 255)
+HIGHLIGHT = (0xff, 0xa5, 0x1f, 255)      # the word being spoken (owner's reference video, 2026-11-02)
 
 
 _ARABIC = __import__("re").compile(r"[؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿]")
@@ -142,8 +143,9 @@ def split_lines(text, w, max_lines=2, scale=1.0, max_w=None):
     return [sep.join(p) for p in pieces] or [str(text)]
 
 
-def caption_image(text, w, h, logo_top=None, center_y=None, scale=1.0, center_x=None, max_w=None):
-    """(image, x, y) for one caption, or None for empty text. center_y overrides the site's default height."""
+def caption_image(text, w, h, logo_top=None, center_y=None, scale=1.0, center_x=None, max_w=None, highlight=None):
+    """(image, x, y) for one caption, or None for empty text. center_y overrides the site's default height.
+    highlight: the index of a word (in text.split()) drawn in HIGHLIGHT; left-to-right scripts only."""
     if not str(text).strip():
         return None
     fs = round(w * 0.058 * scale)                 # scale: Settings.caption_scale (1.0 = as on the site)
@@ -167,23 +169,48 @@ def caption_image(text, w, h, logo_top=None, center_y=None, scale=1.0, center_x=
         cx = _center_x(center_x, tw, pad_x, w)
         d.rounded_rectangle((cx - tw / 2 - pad_x, y - fs / 2 - pad_y, cx + tw / 2 + pad_x, y + fs / 2 + pad_y),
                             radius=fs * 0.3, fill=BOX)
+    plain = highlight is None or is_cjk(text) or _ARABIC.search(str(text))
+    first = 0                                       # index of each line's first word in text.split()
     for i, ln in enumerate(lines):
         tw = min(max_w, font.getlength(_vis(ln)))
-        d.text((_center_x(center_x, tw, pad_x, w), base_y + i * lh + fs * 0.04), _vis(ln), font=font, fill=TEXT, anchor="mm")
+        cx, cy = _center_x(center_x, tw, pad_x, w), base_y + i * lh + fs * 0.04
+        words = ln.split()
+        if plain or not first <= highlight < first + len(words):
+            d.text((cx, cy), _vis(ln), font=font, fill=TEXT, anchor="mm")
+        else:                                       # the same line, word by word, so one word can be coloured
+            x = cx - font.getlength(ln) / 2
+            for k, word in enumerate(words):
+                d.text((x, cy), word, font=font, fill=HIGHLIGHT if first + k == highlight else TEXT, anchor="lm")
+                x += font.getlength(word + " ")
+        first += len(words)
     box = img.getbbox()
     return img.crop(box), box[0], box[1]
 
 
-SHAPED_SIZE = 1.9       # Nastaliq at this many times the Latin size reads about as large (its letters sit small in the em)
+SHAPED_SIZE = 1.5       # Urdu (Noto Naskh Arabic) at this many times the Latin size: Arabic-script letters sit small
+                        # in the em, and the owner asked for Urdu "a bit bigger" (2026-11-02)
+FONTS_DIR = ROOT / "assets" / "fonts"     # bundled fonts libass loads (Noto Naskh Arabic, SIL OFL 1.1: OFL.txt)
 
 
-def shaped_masks(job, texts, w, fs, font, max_w):
+def bundled_fonts(dest):
+    """Copy the bundled fonts next to an .ass file, for ffmpeg's fontsdir=. (a relative path, no drive colons)."""
+    import shutil
+    dest = pathlib.Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in FONTS_DIR.glob("*.ttf"):
+        if not (dest / f.name).exists():
+            shutil.copy(f, dest / f.name)
+
+
+def shaped_masks(job, texts, w, fs, font, max_w, words=False):
     """White-on-black renders of each text by libass (HarfBuzz shaping), one per text, for scripts Pillow here
-    can't shape (Urdu Nastaliq: Pillow has no raqm). Each text is wrapped by libass at max_w and centred. All texts
-    go in one ffmpeg call: text k is shown at second k of a 1 fps blank video."""
+    can't shape (Urdu: Pillow has no raqm). Each text is wrapped by libass at max_w and centred. All texts
+    go in one ffmpeg call: frame k of a 1 fps blank video is one render.
+    words=True: returns (masks, word masks), the second a list per text of one mask per word (text.split()) with
+    only that word drawn, at the same place as in the whole text: the word being spoken is coloured from it."""
     import subprocess
     if not texts:
-        return []
+        return ([], []) if words else []
     d = job.path("work", "shaped_captions")
     d.mkdir(parents=True, exist_ok=True)
     for old in d.glob("*"):
@@ -198,24 +225,47 @@ def shaped_masks(job, texts, w, fs, font, max_w):
            "MarginR, MarginV, Encoding",
            # plain strokes: a bold-like outline made Nastaliq harder to read
            f"Style: T,{font},{fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,"
-           f"{margin},{margin},0,1",
+           # Encoding -1: libass finds each line's base direction itself. With 1, a word coloured apart (the
+           # highlighted one) was moved to the far end of a right-to-left line
+           f"{margin},{margin},0,-1",
            "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+    frames, layout = [], []          # layout: (text index, word index or None) of each frame
     for k, t in enumerate(texts):
+        ws = esc(t).split()
+        # with words, the whole text carries the same per-word tags (all opaque): a tag splits libass's runs, and
+        # untagged text laid out differently, so the word masks missed their words (job youtube_com_20261020-171631)
+        frames.append(" ".join("{\\alpha&H00&}" + x for x in ws) if words else esc(t))
+        layout.append((k, None))
+        if words:
+            for j in range(len(ws)):
+                # every word stays in the line (so the layout is the same), all but word j fully transparent
+                frames.append(" ".join(("{\\alpha&H00&}" if n == j else "{\\alpha&HFF&}") + x for n, x in enumerate(ws)))
+                layout.append((k, j))
+    for n, t in enumerate(frames):
         # right-to-left marks: libass lays a line out left-to-right by default, which put a closing comma or full
         # stop at the start of the Urdu line ("،سب سے…")
-        ass.append(f"Dialogue: 0,{_ts(k)},{_ts(k + 0.5)},T,,0,0,0,,\u200f{esc(t)}\u200f")
+        ass.append(f"Dialogue: 0,{_ts(n)},{_ts(n + 0.5)},T,,0,0,0,,\u200f{t}\u200f")
     (d / "shaped.ass").write_text("\n".join(ass), encoding="utf-8-sig")
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=black:s={w}x{hgt}:r=1:d={len(texts)}",
-                    "-vf", "ass=shaped.ass", "-frames:v", str(len(texts)), "-start_number", "0", "m_%04d.png"],
+    bundled_fonts(d)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=black:s={w}x{hgt}:r=1:d={len(frames)}",
+                    "-vf", "ass=shaped.ass:fontsdir=.", "-frames:v", str(len(frames)), "-start_number", "0", "m_%04d.png"],
                    cwd=d, check=True, capture_output=True)
-    return [Image.open(d / f"m_{k:04d}.png").convert("L") for k in range(len(texts))]
+    imgs = [Image.open(d / f"m_{n:04d}.png").convert("L") for n in range(len(frames))]
+    masks = [img for img, (_k, j) in zip(imgs, layout) if j is None]
+    if not words:
+        return masks
+    per_word = [[] for _ in texts]
+    for img, (k, j) in zip(imgs, layout):
+        if j is not None:
+            per_word[k].append(img)
+    return masks, per_word
 
 
 def _ts(t):
     return f"{int(t // 3600)}:{int(t // 60 % 60):02d}:{t % 60:05.2f}"
 
 
-def caption_from_mask(mask, w, h, fs, logo_top=None, center_y=None, center_x=None):
+def caption_from_mask(mask, w, h, fs, logo_top=None, center_y=None, center_x=None, highlight=None):
     """(image, x, y) for one caption drawn as libass shaped it (mask: white text on black), on the same rounded
     dark boxes, padding and position as caption_image: one box per text line."""
     if mask is None or not mask.getbbox():
@@ -253,6 +303,12 @@ def caption_from_mask(mask, w, h, fs, logo_top=None, center_y=None, center_x=Non
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     layer.paste(text, (dx, dy))
     img = Image.alpha_composite(img, layer)
+    if highlight is not None:                     # the word being spoken, drawn over itself in HIGHLIGHT
+        word = Image.new("RGBA", highlight.size, HIGHLIGHT[:3] + (0,))
+        word.putalpha(highlight)
+        layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        layer.paste(word, (dx, dy))
+        img = Image.alpha_composite(img, layer)
     box = img.getbbox()
     return img.crop(box), box[0], box[1]
 
@@ -264,7 +320,7 @@ def _center_x(center_x, tw, pad_x, w):
 
 
 def overlays(job, cues, w, h, captions=True, logo=True, center_y=None, scale=1.0, center_x=None, max_w=None,
-             shaped_font=None):
+             shaped_font=None, word_starts=None):
     """Write the PNGs and return [(png path, x, y, start, end or None)]. The logo stays on the whole video."""
     out_dir = job.path("work", "deendub_overlays")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -277,17 +333,42 @@ def overlays(job, cues, w, h, captions=True, logo=True, center_y=None, scale=1.0
         badge.save(p)
         items.append((p, left, top, None, None))
         logo_top = top
-    masks = {}
+    masks, word_masks = {}, {}
     if captions and shaped_font:        # Urdu: libass shapes the letters, the boxes are drawn here
         fs = round(w * 0.058 * scale * SHAPED_SIZE)
-        texts = [en for _t1, _t2, en, _ar in cues if str(en).strip()]
-        masks = dict(zip(texts, shaped_masks(job, list(dict.fromkeys(texts)), w, fs, shaped_font, max_w or w * 0.84)))
+        texts = list(dict.fromkeys(en for _t1, _t2, en, _ar in cues if str(en).strip()))
+        lit = {en for i, (_t1, _t2, en, _ar) in enumerate(cues) if (word_starts or {}).get(i)}
+        whole, words = shaped_masks(job, texts, w, fs, shaped_font, max_w or w * 0.84, words=bool(lit))
+        masks, word_masks = dict(zip(texts, whole)), dict(zip(texts, words))
+
+    def draw(en, k=None):
+        if shaped_font:
+            hm = word_masks.get(en, [])[k] if k is not None and k < len(word_masks.get(en, [])) else None
+            return caption_from_mask(masks.get(en), w, h, round(w * 0.058 * scale), logo_top, center_y, center_x, hm)
+        return caption_image(en, w, h, logo_top, center_y, scale, center_x, max_w, highlight=k)
+
     if captions:
         for i, (t1, t2, en, _ar) in enumerate(cues):
-            cap = (caption_from_mask(masks.get(en), w, h, round(w * 0.058 * scale), logo_top, center_y, center_x)
-                   if shaped_font else caption_image(en, w, h, logo_top, center_y, scale, center_x, max_w))
-            if cap:
+            cap = draw(en)
+            if not cap:
+                continue
+            starts = (word_starts or {}).get(i)
+            if not starts:
                 p = out_dir / f"cue_{i:04d}.png"
                 cap[0].save(p)
                 items.append((p, cap[1], cap[2], t1, t2))
+                continue
+            # karaoke: the caption as it is until its first word, then one image per word with that word in orange
+            if starts[0] > t1 + 0.02:
+                p = out_dir / f"cue_{i:04d}.png"
+                cap[0].save(p)
+                items.append((p, cap[1], cap[2], t1, starts[0]))
+            for k, a in enumerate(starts):
+                b = starts[k + 1] if k + 1 < len(starts) else t2
+                if b - a < 0.005:
+                    continue
+                word = draw(en, k)
+                p = out_dir / f"cue_{i:04d}_w{k:03d}.png"
+                word[0].save(p)
+                items.append((p, word[1], word[2], a, b))
     return items

@@ -39,8 +39,8 @@ class SharedPresetTests(unittest.TestCase):
         self.assertNotIn("lang", preset.voices["S1"])
 
     def test_shared_engine_intersection_and_rejection_happen_without_switching_engines(self):
-        self.assertEqual(languages.shared_voice_engines(["ar-en", "ar-fr", "ar-pt"]), ["higgs", "chatterbox", "omnivoice"])
-        self.assertEqual(languages.shared_voice_engines(["ar-en", "ar-ur"]), ["higgs", "omnivoice"])
+        self.assertEqual(languages.shared_voice_engines(["ar-en", "ar-fr", "ar-pt"]), ["higgs", "boson", "chatterbox", "omnivoice"])
+        self.assertEqual(languages.shared_voice_engines(["ar-en", "ar-ur"]), ["higgs", "boson", "omnivoice"])
         voices = {"S1": {"engine": "higgs"}, "S2": {"engine": "chatterbox"}}
         before = copy.deepcopy(voices)
         with self.assertRaisesRegex(ValueError, "S2: Urdu.*higgs"):
@@ -56,8 +56,8 @@ class SharedPresetTests(unittest.TestCase):
         for target in ("fr", "ur"):
             routed = pipeline.for_direction(Job(direction=f"ar-{target}"), preset)
             self.assertEqual(routed.voices["S1"]["engine"], "higgs")
-        preset.voices["S1"]["engine"] = "breeze"
-        with self.assertRaisesRegex(ValueError, "French cannot use breeze"):
+        preset.voices["S1"]["engine"] = "indextts"
+        with self.assertRaisesRegex(ValueError, "French cannot use indextts"):
             pipeline.for_direction(Job(direction="ar-fr"), preset)
 
     def test_project_preset_merges_partial_edits_and_does_not_use_open_run(self):

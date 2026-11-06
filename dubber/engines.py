@@ -153,6 +153,9 @@ def fish_config():
 
 
 def sidecar_installed(engine, s: Settings):
+    if engine == "boson":
+        from .boson import api_key
+        return bool(api_key(s))
     if engine == "higgs":
         return higgs_installed(s)
     if engine == "fish":
@@ -174,7 +177,7 @@ HIGGS_PORT = 49175
 
 def running(engine):
     """Whether the engine's server is already up (no start needed)."""
-    if engine == "fish":
+    if engine in ("fish", "boson"):
         return True                              # a web API: nothing to start
     port = HIGGS_PORT if engine == "higgs" else SIDECARS.get(engine)
     return bool(port) and _alive(f"http://127.0.0.1:{port}")
@@ -212,7 +215,8 @@ def _ensure_higgs(s: Settings, wait=120):
         cfg.write_text(json.dumps({
             "host": "127.0.0.1", "port": HIGGS_PORT, "backend": "cuda", "lazy_load": True, "max_loaded_models": 1,
             "models": [{"id": "higgs", "family": "higgs_audio_tts", "path": (d / s.higgs_model).as_posix(),
-                        "task": "clon", "mode": "offline"}]}, indent=1), encoding="utf-8")
+                        "task": "clon", "mode": "offline",
+                        "session_options": {"higgs_audio_tts.reference_prefill_mode": "exact"}}]}, indent=1), encoding="utf-8")
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         _higgs = subprocess.Popen([str(d / "bin" / "audiocpp_server.exe"), "--config", str(cfg), "--no-ui", "--log",
                                    "--log-file", str(logs / "higgs.log")], cwd=str(d),
@@ -234,6 +238,11 @@ def ensure_sidecar(engine, s: Settings, wait=180):
 
 def _ensure_sidecar(engine, s: Settings, wait=180):
     """Start the engine's server if it isn't answering; returns its URL."""
+    if engine == "boson":
+        from .boson import URL, api_key, BosonError
+        if not api_key(s):
+            raise BosonError("Boson needs an API key (Settings → Services).")
+        return URL
     if engine == "higgs":
         return ensure_higgs(s)
     if engine == "fish":
@@ -278,8 +287,15 @@ def make_room_for(engine, speech_url=None):
     engine is Higgs. Keeping models loaded between videos is only safe one voice engine at a time: Higgs left in
     VRAM plus IndexTTS overflowed the 16 GB card into system RAM and ran ~100x slower (job 20261020-175627).
     Fish Audio runs on Fish's servers: nothing is unloaded for it."""
-    if engine == "fish":
+    if engine in ("fish", "boson"):
         return
+    if engine == "higgs" and speech_url:
+        # Three resident analysis models plus local Higgs can overflow a 16 GB card.
+        # Keep Whisper for timing checks; cloud voice providers keep all analysis models hot.
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{speech_url}/unload?keep_whisper=true", method="POST"), timeout=30)
+        except Exception:  # noqa: BLE001 - older/external workers may only offer a full unload
+            pass
     for other, port in SIDECARS.items():
         if other != engine:
             try:          # the Chatterbox process stays up for the CPU voice check; only its GPU models go

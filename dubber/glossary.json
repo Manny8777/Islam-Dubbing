@@ -14,6 +14,7 @@
   {"ar": "الآخرة", "en": ["the Hereafter", "akhirah"], "note": ""},
   {"ar": "التوحيد", "en": ["Tawhid", "monotheism", "the Oneness of Allah"], "note": ""},
   {"ar": "الصلاة", "en": ["prayer", "salah"], "note": ""},
-  {"ar": "الزكاة", "en": ["zakah", "zakat", "obligatory charity"], "note": ""}
+  {"ar": "الزكاة", "en": ["zakah", "zakat", "obligatory charity"], "note": ""},
+  {"ar": "الحديث", "en": ["hadith"], "note": "the Prophet's ﷺ reported words: keep 'hadith', never 'narration' or 'report'. Only when it means a hadith; «الحديث» as 'the talk / speech' is translated normally."}
  ]
 }

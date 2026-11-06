@@ -22,6 +22,10 @@ if "cohere" not in SKIP:
         print(f"  couldn't download it: {str(e)[:200]}", flush=True)
         sys.exit(3 if gated else 1)
 
+print("Word aligners (Arabic and English wav2vec2, where each word is said)…", flush=True)
+for repo in ("jonatasgrosman/wav2vec2-large-xlsr-53-arabic", "facebook/wav2vec2-base-960h"):
+    snapshot_download(repo, allow_patterns=["*.json", "*.txt", "*.safetensors", "*.bin"])   # not the Flax / TF copies
+
 print("Nemotron 3 Diarization (who speaks when)…", flush=True)
 snapshot_download("nvidia/Nemotron-3-Diarization")
 

@@ -8,11 +8,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install ffmpeg when missing
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Install the app's environment
         run: |
           uv venv .venv --python 3.11
           uv pip install --python .venv\Scripts\python.exe -r requirements.txt
       - name: Unit tests (no GPU, no models)
         run: .venv\Scripts\python.exe -m unittest discover -s tests
+      - name: Frontend tests (no browser downloads)
+        shell: pwsh
+        run: node --test (Get-ChildItem tests/ui_*.test.cjs).FullName
       - name: No secrets in the tree
         run: python tools\make_release.py --check

@@ -25,6 +25,7 @@ BASE = "https://deendub.com"
 MAX_VIDEO = 300 * 1024 * 1024
 MAX_SOURCE = 1024 * 1024 * 1024
 ACTIVE = {"queued", "validating", "uploading", "publishing"}
+SUBMISSION_PREFIX = "dd_studio_"
 
 
 class PublishError(Exception):
@@ -277,6 +278,10 @@ class Remote:
         self.session = session or requests.Session()
 
     def call(self, method, path, body=None, data=None, headers=None):
+        if self.token.startswith(SUBMISSION_PREFIX):
+            path = path.replace("/api/admin/imports", "/api/studio/imports", 1).replace("/api/admin/dubs", "/api/studio/dubs", 1)
+            if path.startswith("/api/dubs/"):
+                path = path.replace("/api/dubs/", "/api/studio/dubs/", 1)
         if not path.startswith("/api/"):
             raise PublishError("The publishing service returned an invalid endpoint.", 502)
         auth_headers = {"Authorization": "Bearer " + self.token, "Origin": BASE,
@@ -346,7 +351,18 @@ class Publisher:
         self.lock = threading.RLock()
         self.threads = {}
 
+    def _config(self):
+        try:
+            value = json.loads((self.root / ".deendub-publish.json").read_text(encoding="utf-8-sig"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
     def _token(self):
+        config = self._config()
+        submission = os.environ.get("DEENDUB_SUBMISSION_TOKEN", "").strip() or str(config.get("submission_token") or "").strip()
+        if submission:
+            return submission
         token = os.environ.get("DEENDUB_ADMIN_TOKEN", "").strip()
         if not token:
             try:
@@ -357,6 +373,39 @@ class Publisher:
         if not token:
             raise PublishError("DeenDub publishing is not configured on this computer.", 503)
         return token
+
+    def connection(self):
+        try:
+            token = self._token()
+            return {"configured": True, "mode": "submission" if token.startswith(SUBMISSION_PREFIX) else "admin",
+                    "account": self._config().get("submission_account") if token.startswith(SUBMISSION_PREFIX) else None}
+        except PublishError:
+            return {"configured": False, "mode": "submission", "account": None}
+
+    def connect(self, token):
+        if not isinstance(token, str) or not re.fullmatch(r"dd_studio_[a-f0-9]{64}", token.strip()):
+            raise PublishError("Paste the connection key from your DeenDub account.")
+        token = token.strip()
+        remote = self.remote_factory(token)
+        try:
+            result = remote.call("GET", "/api/studio/me")
+        finally:
+            remote.close()
+        if result.get("scope") != "submit-for-review" or not result.get("user", {}).get("id"):
+            raise PublishError("DeenDub could not verify this connection. Create a new key in your account.", 401)
+        with self.lock:
+            if any(thread.is_alive() for thread in self.threads.values()):
+                raise PublishError("Wait for the current upload before changing your DeenDub connection.", 409)
+            config = self._config()
+            config.update(submission_token=token, submission_account=result["user"].get("email") or result["user"].get("name"))
+            temporary = self.root / (".deendub-publish." + uuid.uuid4().hex + ".tmp")
+            try:
+                temporary.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+                temporary.chmod(0o600)
+                os.replace(temporary, self.root / ".deendub-publish.json")
+            finally:
+                temporary.unlink(missing_ok=True)
+        return self.connection()
 
     def _directory(self, job_id):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id or ""):
@@ -385,6 +434,7 @@ class Publisher:
     def status(self, job_id):
         with self.lock:
             state = self._read(job_id)
+            self._refresh_submission(job_id, state)
             if state["state"] in ACTIVE and not self.threads.get(job_id, threading.Thread()).is_alive():
                 state = {**state, "state": "error", "error": "Publishing was interrupted. Click Retry to continue.",
                          "message": "Upload saved for retry"}
@@ -417,7 +467,39 @@ class Publisher:
                 public["configured"] = True
             except PublishError:
                 public["configured"] = False
+            public.update(self.connection())
             return public
+
+    def _refresh_submission(self, job_id, state):
+        if state.get("state") != "submitted" or time.time() - state.get("checked_at", 0) < 30:
+            return
+        try:
+            token = self._token()
+            if not token.startswith(SUBMISSION_PREFIX):
+                return
+            children = state.get("children") or [{"key": job_id}]
+            remote = self.remote_factory(token)
+            try:
+                for child in children:
+                    record = state if child["key"] == job_id else self._read(child["key"])
+                    if record.get("state") != "submitted" or not record.get("dub_id"):
+                        continue
+                    result = remote.call("GET", f"/api/studio/dubs/{record['dub_id']}")
+                    decision = {"done": "published", "rejected": "rejected"}.get(result.get("status"), "submitted")
+                    self._save(child["key"], record, state=decision, checked_at=time.time(),
+                               message={"published": "Approved and published on DeenDub", "rejected": "Your submission was not approved.",
+                                        "submitted": "Submitted to DeenDub. Waiting for admin approval."}[decision])
+                if state.get("children"):
+                    decisions = [self._read(child["key"]).get("state") for child in children]
+                    decision = "submitted" if "submitted" in decisions else "rejected" if "rejected" in decisions else "published"
+                    self._save(job_id, state, state=decision, checked_at=time.time(),
+                               message={"submitted": "Submitted to DeenDub. Waiting for admin approval.",
+                                        "rejected": "Some submissions were not approved. Check each language for details.",
+                                        "published": "Approved and published on DeenDub"}[decision])
+            finally:
+                remote.close()
+        except (PublishError, requests.RequestException):
+            state["checked_at"] = time.time()
 
     def active(self, job_id):
         with self.lock:
@@ -497,13 +579,15 @@ class Publisher:
             self._save(job_id, state, state="uploading")
             for child, data, output, _ in entries:
                 self._run(child["key"], job_dir, data, output, self._read(child["key"]), token)
-            failed = [c["label"] for c, *_ in entries if self._read(c["key"]).get("state") != "published"]
+            failed = [c["label"] for c, *_ in entries if self._read(c["key"]).get("state") not in {"published", "submitted"}]
             if failed:
                 self._save(job_id, state, state="error", message="Some languages need another try",
                            error="Retry to finish: " + ", ".join(failed) + ". Published languages are saved.")
             else:
-                self._save(job_id, state, state="published", progress=1,
-                           message=f"Published {len(entries)} language{'s' if len(entries) != 1 else ''} to DeenDub", error=None)
+                pending = any(self._read(c["key"]).get("state") == "submitted" for c, *_ in entries)
+                self._save(job_id, state, state="submitted" if pending else "published", progress=1,
+                           message="Submitted to DeenDub. Waiting for admin approval." if pending else f"Published {len(entries)} language{'s' if len(entries) != 1 else ''} to DeenDub", error=None,
+                           checked_at=time.time())
         except Exception:
             self._save(job_id, state, state="error", message="Publishing needs another try",
                        error="Your local videos and completed uploads are safe. Retry to continue.")
@@ -648,9 +732,10 @@ class Publisher:
                            message="Updating the existing library video")
                 remote.call("POST", replacement_prefix + "/publish",
                             {"upload_token": upload_token, "thumb_key": thumb_key})
-            else:
+            elif not dub.get("submitted_at"):
                 self._source(remote, dub_id, original, time_map, job_id, state)
-            if not replacement_id and dub.get("status") != "done":
+            submission = token.startswith(SUBMISSION_PREFIX)
+            if not replacement_id and dub.get("status") != "done" and not dub.get("submitted_at"):
                 if not dub.get("video_url"):
                     self._video(remote, prefix, initialized, snapshot, job_id, state)
                 if not dub.get("thumb_url"):
@@ -660,13 +745,16 @@ class Publisher:
                     remote.call("POST", prefix + "/complete", {"kind": "thumb", "render_generation": None})
                     image.unlink(missing_ok=True)
                 self._save(job_id, state, state="publishing", progress=.98, message="Adding to the public library")
-                remote.call("POST", f"/api/admin/dubs/{dub_id}/publish",
-                            {"title": state["title"], "description": state["description"]})
-            elif not replacement_id:
+                dub = remote.call("POST", f"/api/admin/dubs/{dub_id}/publish",
+                                  {"title": state["title"], "description": state["description"]}) or dub
+            elif not replacement_id and not submission:
                 if dub.get("title") != state["title"] or (dub.get("description") or "") != state["description"]:
                     remote.call("POST", f"/api/admin/dubs/{dub_id}/details",
                                 {"title": state["title"], "description": state["description"]})
-            self._save(job_id, state, state="published", progress=1, message="Published to DeenDub", error=None,
+            pending = submission and dub.get("status") != "done"
+            self._save(job_id, state, state="submitted" if pending else "published", progress=1,
+                       message="Submitted to DeenDub. Waiting for admin approval." if pending else "Published to DeenDub", error=None,
+                       checked_at=time.time(),
                        upload=None, parts=None, source_upload=None, source_parts=None,
                        replacement_id=None, replacement_thumb_key=None)
             snapshot.unlink(missing_ok=True)
