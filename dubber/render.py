@@ -651,7 +651,12 @@ def render_audio(job, s, output_dir, en_srt, ar_srt, total):
     """Dub the supplied vocal stem, then combine it with the supplied background."""
     vocals, mixed, mp3 = output_dir / "dubbed_vocals.wav", output_dir / "dub.wav", output_dir / "dub.mp3"
     track = room_echo(job, job.path("work", "dub_track.wav")) if getattr(s, "room_echo", False) else job.path("work", "dub_track.wav")
+    # dub_track.wav is float and can peak at TRACK_PEAK (1.6) on a sharp line; writing it straight to 16-bit PCM
+    # clipped every sample over 1.0 (job 08 Manaf run: 200 samples at 0.999+, peak 1.000, while the mixed dub was
+    # clean because it goes through alimiter). squash the overshoot here as well -- acompressor, because this
+    # build's alimiter stops at full scale whatever limit= says (measured: limit=0.5 -> peak 1.0000).
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(track),
+                    "-af", "acompressor=threshold=0.5:ratio=20:attack=1:release=50",
                     "-vn", "-ar", "48000", "-c:a", "pcm_s16le", "-rf64", "auto", str(vocals)], check=True)
     background = job.data.get("background_source")
     if background:

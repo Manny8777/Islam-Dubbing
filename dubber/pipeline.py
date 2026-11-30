@@ -5259,6 +5259,17 @@ def build_track(job: Job, s: Settings):
             fitted = job.path("work", "fit.wav")
             ffmpeg("-i", _levelled(job, u, s), "-filter:a", f"atempo={speed:.4f}", "-ar", SR, fitted)
             wav, _ = sf.read(fitted, dtype="float32")
+        elif not (u.get("tts") or {}).get("original"):
+            # English shorter than the speaker: slow the take gently (never below FILL_TAIL_MIN_SPEED) so he is not
+            # left talking over silence. follow_pauses only lengthens the pauses it finds, so a line 0.3-1 s short of
+            # the speaker used to leave that much dead air (job 08: 22 s over 10 lines).
+            cover = min(slot, max(0.0, u["end"] - place))
+            taken = len(wav) / SR
+            if cover - taken >= FILL_TAIL_MIN_S:
+                slow = max(FILL_TAIL_MIN_SPEED, taken / cover)
+                if slow < 0.995:
+                    speed = slow
+                    wav = _tempo(wav, speed, job)
         track = _place_clip(job, track, u, wav, place, pop=s.pop_filter)     # grows the track for a long, late-running dub
         u["speedup"] = round(speed, 3)
         prev_end = u["dub_end_raw"]               # timeline edits never push the next line
@@ -5292,10 +5303,19 @@ def overflowing(job: Job, s: Settings):
 
 FIT_SHORT = 0.88      # English under this share of the speaker's time leaves him talking in silence: written fuller
 FIT_SHORT_S = 1.0     # ... when that silence is at least this long
+FILL_TAIL_MIN_S = 0.30    # English still short of the speaker by this much: the take is slowed to cover him (see
+FILL_TAIL_MIN_SPEED = 0.90   # build_track). Never slower than this, so a short line never sounds dragged. Fitting
+#                              only rewrites the text when it is 12% short over a full second, so every 0.3-1 s
+#                              miss between those bounds stayed silence under a talking speaker (job 08: 10 gaps,
+#                              22 s; u#10 left 0.9 s of Arabic unspoken, u#17 0.8 s, u#71 0.7 s).
 FIT_LONG_S = 0.5      # a line this little over its time is left to the placement's speed-up, not rewritten (job
                       # 20261031-160553: 3 more rounds, ~2 min, swinging one line between 19 and 20 words for 0.3 s)
-FIT_ROUNDS = 4        # at most this many rewrite + re-voice rounds (fewer once every line fits); what still misses
-                      # after them keeps its best version
+FIT_ROUNDS = 0        # rewrite + re-voice rounds. 0: a line keeps the wording the translator gave it, is placed in its
+                      # own stamp and only sped up (max_speedup, 1.5x) when the English runs long -- the rest of the
+                      # overrun goes into the pause after it. Each round was an LLM rewrite plus a fresh take of every
+                      # line it touched; in a 22-language batch that is the bulk of the voice stage (job 08 run 4:
+                      # rounds 1-2 took 04:12:43-04:15:32 of a 3-minute voice stage). Short lines need no round at all
+                      # (build_track slows the take); long ones are handled by the speed-up.
 # Job x_com_20261027-153957 (19 lines), 2 rounds at 0.8: every line complete at 1x, the video its own length, but 12 s
 # of the speaker talking over silence, mostly in lines left at 0.67-0.81 of his time.
 
@@ -5398,7 +5418,15 @@ def _timing_rewrites(job, settings, long_, short_, glossary, log):
 def fit_lengths(job: Job, s: Settings, log=print, on_stage=_noop_stage):
     """Keep the video and the voice at 1x and fit the WORDS instead: a line too long for its time before the next
     line is shortened, one that ends while the speaker is still talking is written fuller, and both are voiced
-    again. Lengths are of the takes as placed (levelled, long pauses capped)."""
+    again. Lengths are of the takes as placed (levelled, long pauses capped).
+
+    With FIT_ROUNDS = 0 nothing here runs: the wording stays as translated, placement speeds a long line up to
+    max_speedup and lets the rest of the overrun run into the pause after it, and build_track slows a short line to
+    cover the speaker. That also skips _closer_takes(), which re-voices every line still off its time with three
+    more seeds -- the other half of the voice stage's cost across 22 languages."""
+    if FIT_ROUNDS <= 0:
+        log("Word fitting off: each line keeps its wording, is placed in its own time, sped up to 1.5x at most.")
+        return
     tried = {}            # line id -> [(miss, en, say, say_for, tts)]: every version voiced, the best one is kept
     seen = {}             # line id -> [(words, seconds)] of each version, for the next word budget
     for rnd in range(FIT_ROUNDS + 1):
@@ -5418,7 +5446,7 @@ def fit_lengths(job: Job, s: Settings, log=print, on_stage=_noop_stage):
             fast = room * fit_speed(s)
             over = secs - fast
             needs_shorter = over > _fit_overrun_tolerance(job, u) * fit_speed(s)
-            miss = over * 10 + 100 if needs_shorter else max(0.0, target * FIT_SHORT - secs)
+            miss = over * 10 + 100 if needs_shorter else max(0.0, target * FILL_TAIL_MIN_SPEED - secs)
             identity = _fit_identity(u)
             tried.setdefault(identity, []).append((miss, u["en"], u.get("say"), u.get("say_for"), copy.deepcopy(u["tts"])))
             seen.setdefault(identity, []).append((n, secs))
@@ -5426,7 +5454,11 @@ def fit_lengths(job: Job, s: Settings, log=print, on_stage=_noop_stage):
                 budget = _fit_budget(seen[identity], fast * 0.95)
                 if budget and budget < n:
                     long_[u["id"]] = max(SHORTEST_WORDS, budget)
-            elif secs < FIT_SHORT * spoken_s and spoken_s - secs >= FIT_SHORT_S:
+            elif secs < FILL_TAIL_MIN_SPEED * spoken_s and spoken_s - secs >= FIT_SHORT_S:
+                # A line this short is now covered by slowing the take (build_track, down to FILL_TAIL_MIN_SPEED):
+                # rewording it fuller only bought a whole rewrite + re-voice round per language for a gap the
+                # placement closes for free. Rewrite only what the slowdown cannot cover (job 08 run 4: 7 lines
+                # "too short" -> 0, one fewer round in all 22 languages).
                 budget = _fit_budget(seen[identity], target * 0.97)
                 if budget and budget > n:
                     short_[u["id"]] = budget

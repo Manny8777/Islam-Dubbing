@@ -75,29 +75,29 @@ class Settings:
     mdx_python: str = _venv_python("mdx")
     mdx_model_dir: str = _engine("mdx", "models")
     whisper_model: str = "cohere:CohereLabs/cohere-transcribe-arabic-07-2026" # speech recogniser: a Whisper size, or cohere:/nemo:/seamless:<repo>
-    beam_size: int = 5
+    beam_size: int = 10
     vad_filter: bool = True
     initial_prompt: str = ""
     max_line_seconds: float = 10.0                  # longest line before we split
-    pause_ms: int = 400                             # a silence this long counts as a pause (marked "." in the Arabic)
+    pause_ms: int = 300                             # a silence this long counts as a pause (marked "." in the Arabic)
     tone_from_audio: bool = False                   # MOSS-Audio hears each line's delivery; Breeze is directed by it
     moss_dir: str = _engine("moss-audio")           # optional: MOSS-Audio: code/, MOSS-Audio-4B-Instruct/ and its .venv
     smart_blocks: bool = True                       # the proofread step groups the pauses into sentence blocks
     min_pause_split: float = 0.6                    # a pause this long ends a line
-    guess_speakers: bool = True                     # tell speakers apart by voice (S1 speaks most), text guess as fallback
+    guess_speakers: bool = False                    # tell speakers apart by voice (S1 speaks most), text guess as fallback
     speaker_detector: str = "nemotron"              # "nemotron" (NVIDIA Nemotron 3 Diarization) or "voice" (fingerprint windows)
     auto_fix: bool = True                           # the model settles disagreements itself (Arabic and English)
-    keep_dhikr: bool = True                         # translate step: dhikr / tasbeeh stay in the speaker's own Arabic voice
+    keep_dhikr: bool = False                        # translate step: dhikr / tasbeeh stay in the speaker's own Arabic voice
     keep_honorifics: bool = True                    # ... and so do honorifics (تعالى, صلى الله عليه وسلم, رضي الله عنه…)
     tashkeel: bool = True                           # proofread step: add diacritics (tashkeel) to the Arabic
     proofread_arabic: bool = True                   # proofread step: correct words that were clearly misheard
-    proof_model: str = "Gemma-4-26B-A4B-It-IQ4_XS"                           # proofread step's model; "" = the translation model
+    proof_model: str = "subscription:gemini/gemini-4-hydrogen-medium"        # proofread step's model; "" = the translation model
     proof_batch: int = 5                            # lines per proofreading request (small models skip lines on long lists)
     proof_prompt: str = ""                          # proofread prompt; "" = the built-in one (pipeline.PROOF_PROMPT)
     asr_second_pass: bool = True                   # Cohere: compare Whisper large-v3 in proofreading; Whisper: strict repeat pass
 
     # Translation
-    llm_model: str = "Gemma-4-26B-A4B-It-IQ4_XS"            # the Setup page recommends one for your GPU
+    llm_model: str = "subscription:gemini/gemini-4-hydrogen-medium"            # the Setup page recommends one for your GPU
     temperature: object = None                      # not sent: each model keeps its own default (no setting)
     translation_prompt: str = ""                    # the translation prompt; "" = the built-in one (pipeline.PROMPT)
     lines_per_request: int = 30
@@ -118,13 +118,13 @@ class Settings:
     tts_min_match: float = 0.9
     check_takes: bool = False                        # check each take (language, words, whine, voice match); off = first take is kept
     video_flex: bool = False                         # HeyGen-style: the video slows / tightens around natural-paced English
-    max_video_stretch: float = 1.25                  # a segment may play up to this much slower
+    max_video_stretch: float = 1.15                  # a segment may play up to this much slower
     video_shrink: bool = False                      # legacy saved runs; the video is never sped up (build_flex_track)
     max_video_shrink: float = 1.5                   # ... up to this much faster
     squeeze_pauses: bool = False                    # cut pauses inside each voiced line to the Arabic's longest
-    fast_retake: bool = False                       # voice an overrunning line again, faster (up to max_natural_speed)
-    max_natural_speed: float = 1.0                  # an overrunning line is voiced again up to this much faster
-    max_speedup: float = 1.25                       # last resort: a line still too long after rewording plays this much faster
+    fast_retake: bool = True                        # voice an overrunning line again, faster (up to max_natural_speed)
+    max_natural_speed: float = 1.35                 # an overrunning line is voiced again up to this much faster
+    max_speedup: float = 1.5                        # last resort: a line still too long after rewording plays this much faster
     comfortable_speed: float = 1.1                  # fit_lengths rewords any line that would need more than this speed-up,
                                                     # so the English keeps a natural pace into kept Arabic (job
                                                     # youtube_com_20261105-223406: 20 of 24 lines at 1.35-1.5x sat next to
@@ -139,11 +139,11 @@ class Settings:
     # Output
     burn_subtitles: bool = True
     subtitle_languages: str = "en"                  # both | en | ar | none
-    subtitle_style: str = "youtube"                 # youtube (each line at the bottom, render.write_subs) | deendub (as on deendub.com, dubber/deendub_style.py) | classic
+    subtitle_style: str = "deendub"                 # youtube (each line at the bottom, render.write_subs) | deendub (as on deendub.com, dubber/deendub_style.py) | classic
     deendub_logo: bool = False                       # deendub.com logo bottom-right, as on the site
     settle_flags: bool = True                        # flagged lines go back to the translation model to be fixed or
                                                      # confirmed (dubber/settle.py), instead of waiting for a person
-    verse_captions: bool = True                      # Quran kept in the original audio gets its verses as its caption,
+    verse_captions: bool = False                     # Quran kept in the original audio gets its verses as its caption,
                                                      # in the dub language's translation (quran.VERSE_TEXTS, Tanzil)
     caption_highlight: bool = True                   # deendub captions: the word being spoken in orange (word times
                                                      # from Whisper on the finished dub track, render.dub_words)
@@ -152,14 +152,14 @@ class Settings:
     bed_db: float = -22.0                           # its level, in dB below the dubbed voice
     end_card: bool = False                          # the deendub end card (assets/endcard) after the dub
     pop_filter: bool = False                        # tame plosive thumps ("p", "b") in the dubbed voice (pipeline.depop)
-    enhance_voice: bool = True                      # clean the dubbed voice: echo, hiss, clicks (Resemble Enhance, pipeline.enhance_takes)
+    enhance_voice: bool = False                     # clean the dubbed voice: echo, hiss, clicks (Resemble Enhance, pipeline.enhance_takes)
     enhancer_python: str = _venv_python("enhance")  # Python with resemble-enhance installed
     fill_gaps: bool = False                          # where nobody is dubbed, the original audio plays (athan, nasheed…)
     fr_voice_engine: str = "higgs"                 # legacy saved runs; ignored by shared project presets
     es_voice_engine: str = "higgs"                 # legacy saved runs; ignored by shared project presets
     ur_voice_engine: str = "higgs"                 # legacy saved runs; Urdu still requires Higgs in shared voices
     pt_voice_engine: str = "higgs"                 # legacy saved runs; ignored by shared project presets
-    caption_scale: float = 1.5                      # burned caption size: 1.0 = deendub.com's (5.8% of the width)
+    caption_scale: float = 0.7                      # burned caption size: 1.0 = deendub.com's (5.8% of the width)
     cover_caption_box: bool = False                 # opt in to painting over captions already burned into the source
     # default subtitle area as fractions of the frame [x, y, w, h] (fits any video size); set from job 121118
     caption_frac: list = field(default_factory=lambda: [0.0033, 0.8593, 0.9918, 0.1389])
